@@ -13,7 +13,10 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { feature as topoFeature } from 'topojson-client';
+import { feature as topoFeature, quantize } from 'topojson-client';
+import { presimplify, simplify as simplifyTopo } from 'topojson-simplify';
+import osmtogeojson from 'osmtogeojson';
+import { area as turfArea, difference as turfDifference, featureCollection, simplify as turfSimplify, bbox as turfBbox } from '@turf/turf';
 import { topology } from 'topojson-server';
 import { fetch as ufetch, EnvHttpProxyAgent, type Dispatcher } from 'undici';
 import type { Feature, FeatureCollection, MultiPolygon, Polygon, MultiLineString } from 'geojson';
@@ -49,8 +52,16 @@ const CLASS_RANK: Record<string, number> = { trunk: 3, primary: 3, secondary: 2,
 const CITY_ORDER = ['台北市', '新北市'];
 /** 同名路段相距多遠以內視為同一條路（公尺）。各段算同一條路；隧道、橋梁排除後留下的缺口也要接得起來 */
 const CLUSTER_TOL_M = Number(process.env.CLUSTER_TOL_M ?? 1000);
-/** 簡化容許誤差（公尺） */
-const SIMPLIFY_TOL_M = 3;
+/** 保留拓樸的簡化：三角形面積門檻（平方度，約 2 平方公尺）。路口是不同路共用的點，一定保留 */
+const SIMPLIFY_MIN_W = 2e-10;
+/** 同名路接不起來的端點，距離小於這個就補接（公尺） */
+const GAP_TOL_M = 15;
+/** 接好後短於這個長度、又沒接到其他路的碎線段，刪掉（公尺） */
+const TINY_M = 30;
+/** 雙線道路：同一條路、平行、相距這個距離內的車道（中央分隔島兩側、慢車道）合成一條（公尺） */
+const DUAL_TOL_M = 40;
+/** 小於這個面積的水域（池塘）不扣（平方公尺） */
+const WATER_MIN_M2 = 30000;
 /** 一條路在某區要有多長（或占總長多少）才算「經過」該區 */
 const DISTRICT_MIN_M = 150;
 const DISTRICT_MIN_RATIO = 0.25;
@@ -235,26 +246,140 @@ function polyDist(a: Float64Array, b: Float64Array, stopBelow: number): number {
   return best;
 }
 
-/** Douglas–Peucker（平面公尺） */
-function simplify(cs: Coord[], tol: number): Coord[] {
-  if (cs.length <= 2) return cs;
-  const xy = toXY(cs);
-  const keep = new Uint8Array(cs.length);
-  keep[0] = keep[cs.length - 1] = 1;
-  const stack: [number, number][] = [[0, cs.length - 1]];
-  while (stack.length) {
-    const [s, e] = stack.pop()!;
-    let maxD = -1, idx = -1;
-    for (let i = s + 1; i < e; i++) {
-      const d = distPointSeg(xy[i * 2], xy[i * 2 + 1], xy[s * 2], xy[s * 2 + 1], xy[e * 2], xy[e * 2 + 1]);
-      if (d > maxD) { maxD = d; idx = i; }
+
+
+/** 接成連續的線之後，還接不起來、但端點相距不到 tol 公尺的，直接補接 */
+function joinGaps(lines: Coord[][], tol: number): Coord[][] {
+  const out = lines.map((l) => l.slice());
+  for (;;) {
+    let best: [number, number, number, number] | null = null; // i, j, 接法, 距離
+    for (let i = 0; i < out.length; i++) for (let j = i + 1; j < out.length; j++) {
+      const a = out[i], b = out[j];
+      const pairs: [Coord, Coord, number][] = [
+        [a[a.length - 1], b[0], 0], [a[a.length - 1], b[b.length - 1], 1], [a[0], b[0], 2], [a[0], b[b.length - 1], 3],
+      ];
+      for (const [p, q, how] of pairs) {
+        const d = segLen(p, q);
+        if (d <= tol && (!best || d < best[3])) best = [i, j, how, d];
+      }
     }
-    if (maxD > tol && idx > 0) {
-      keep[idx] = 1;
-      stack.push([s, idx], [idx, e]);
-    }
+    if (!best) return out;
+    const [i, j, how] = best;
+    const a = out[i], b = out[j];
+    const joined = how === 0 ? a.concat(b) : how === 1 ? a.concat(b.slice().reverse())
+      : how === 2 ? a.slice().reverse().concat(b) : b.concat(a);
+    out[i] = joined;
+    out.splice(j, 1);
   }
-  return cs.filter((_, i) => keep[i]);
+}
+
+/**
+ * 有中央分隔島的路（OSM 上是兩條方向相反的單行道）：每個點移到它和對面那條線的中點，
+ * 兩條線就疊在中心線上，畫出來、亮起來都是「一條」路。
+ */
+function collapseDual(ways: { coords: Coord[]; ow: number; rb: boolean }[], tol: number): number {
+  // 同一條路的平行分隔車道（單行對向、或旁邊的慢車道／側車道）：每個點移到
+  // 「自己 + 每條平行、tol 內的其他車道上的垂足」的平均；做幾輪，三條也會收成一條。
+  // 路口附近找不到並排車道的點（垂足落在線段外），沿用同一條線上最近的已移動點的位移，
+  // 免得路口留下一個個小菱形。
+  const ones = ways.filter((w) => !w.rb && w.coords.length >= 2);
+  if (ones.length < 2) return 0;
+  const movedSet = new Set<string>();
+  for (let pass = 0; pass < 3; pass++) {
+    const segs = ones.map((w) => toXY(w.coords));
+    const out = ones.map((w, wi) => {
+      const xy = segs[wi];
+      const n = w.coords.length;
+      const disp: (null | [number, number])[] = new Array(n).fill(null);
+      for (let i = 0; i < n; i++) {
+        const i0 = Math.max(0, i - 1), i1 = Math.min(n - 1, i + 1);
+        let dx = xy[i1 * 2] - xy[i0 * 2], dy = xy[i1 * 2 + 1] - xy[i0 * 2 + 1];
+        const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+        const px = xy[i * 2], py = xy[i * 2 + 1];
+        let sx0 = px, sy0 = py, cnt = 1;
+        for (let oj = 0; oj < segs.length; oj++) {
+          if (oj === wi) continue;
+          const q = segs[oj];
+          let best = tol, bx = 0, by = 0;
+          for (let k = 2; k < q.length; k += 2) {
+            const ax = q[k - 2], ay = q[k - 1], ex = q[k], ey = q[k + 1];
+            const sx = ex - ax, sy = ey - ay;
+            const l2 = sx * sx + sy * sy;
+            if (!l2) continue;
+            const sl = Math.sqrt(l2);
+            if (Math.abs((sx / sl) * dx + (sy / sl) * dy) < 0.9) continue; // 要平行（不管方向）
+            const t = ((px - ax) * sx + (py - ay) * sy) / l2;
+            if (t < -0.02 || t > 1.02) continue; // 垂足要在線段上：前後相接的同名線段不算
+            const fx = ax + t * sx, fy = ay + t * sy;
+            const d = Math.hypot(px - fx, py - fy);
+            if (d < best) { best = d; bx = fx; by = fy; }
+          }
+          if (best < tol && best > 0.3) { sx0 += bx; sy0 += by; cnt++; }
+        }
+        if (cnt > 1) disp[i] = [sx0 / cnt - px, sy0 / cnt - py];
+      }
+      // 沒找到並排車道的點：用同一條線上 25 公尺內最近的已移動點的位移
+      const res: Coord[] = w.coords.map((c, i) => {
+        let d = disp[i];
+        if (!d) {
+          let bestL = 25;
+          for (const dir of [-1, 1]) {
+            let L = 0;
+            for (let j = i + dir; j >= 0 && j < n; j += dir) {
+              L += Math.hypot(xy[j * 2] - xy[(j - dir) * 2], xy[j * 2 + 1] - xy[(j - dir) * 2 + 1]);
+              if (L >= bestL) break;
+              if (disp[j]) { bestL = L; d = disp[j]; break; }
+            }
+          }
+        }
+        if (!d) return c;
+        if (Math.hypot(d[0], d[1]) > 0.3) movedSet.add(wi + ':' + i);
+        return [(xy[i * 2] + d[0]) / KX, (xy[i * 2 + 1] + d[1]) / KY] as Coord;
+      });
+      return res;
+    });
+    ones.forEach((w, i) => { w.coords = out[i]; });
+  }
+  return movedSet.size;
+}
+
+/**
+ * 雙線合成中線後，兩條車道幾乎疊在一起：長的先留，後面的線段如果已經被留下的線蓋住
+ * （tol 公尺內）就剪掉，只留沒蓋到的部分。不剪的話接線時會變成「去了又回來」的線，
+ * 簡化時會被壓扁不見。
+ */
+function dropCovered(lines: Coord[][], tol: number): Coord[][] {
+  const len = (l: Coord[]) => { const xy = toXY(l); let s = 0; for (let i = 2; i < xy.length; i += 2) s += Math.hypot(xy[i] - xy[i - 2], xy[i + 1] - xy[i - 1]); return s; };
+  const order = lines.map((l, i) => [i, len(l)] as const).sort((a, b) => b[1] - a[1]);
+  const kept: Float64Array[] = [];
+  const out: Coord[][] = [];
+  const near = (x: number, y: number) => {
+    for (const q of kept) for (let k = 2; k < q.length; k += 2) {
+      const ax = q[k - 2], ay = q[k - 1], sx = q[k] - ax, sy = q[k + 1] - ay;
+      const l2 = sx * sx + sy * sy;
+      const t = l2 ? Math.max(0, Math.min(1, ((x - ax) * sx + (y - ay) * sy) / l2)) : 0;
+      if (Math.hypot(x - ax - t * sx, y - ay - t * sy) <= tol) return true;
+    }
+    return false;
+  };
+  for (const [i] of order) {
+    const l = lines[i];
+    const xy = toXY(l);
+    const n = l.length;
+    const cov = Array.from({ length: n }, (_, j) => near(xy[j * 2], xy[j * 2 + 1]));
+    // 線段被蓋住：兩端和中點都在已留下的線旁邊
+    const segCov = Array.from({ length: n - 1 }, (_, j) => cov[j] && cov[j + 1]
+      && near((xy[j * 2] + xy[j * 2 + 2]) / 2, (xy[j * 2 + 1] + xy[j * 2 + 3]) / 2));
+    let run: Coord[] = [];
+    const flush = () => { if (run.length >= 2) { out.push(run); kept.push(toXY(run)); } run = []; };
+    for (let j = 0; j < n - 1; j++) {
+      if (segCov[j]) { flush(); continue; }
+      if (!run.length) run.push(l[j]);
+      run.push(l[j + 1]);
+    }
+    flush();
+  }
+  return out;
 }
 
 /** 把端點相接的線段接成較長的線，減少重複座標 */
@@ -355,6 +480,10 @@ interface WayRec {
   hw: string;
   en?: string;
   coords: Coord[];
+  /** 單行道：1 順向、-1 逆向、0 雙向 */
+  ow: number;
+  /** 圓環 */
+  rb: boolean;
   len: number;
   credit: Map<number, number>;
 }
@@ -433,6 +562,37 @@ async function main() {
   }
   console.log(`   下載到 ${rawWays.size} 條有名字的 way`);
 
+  // 2b. 底層路網（所有道路，含巷弄、沒名字的）和水域 -------------------------------
+  // 底層路網只用來畫極淡的線，讓路網看起來連續；不算題目
+  console.log('2b. 底層路網與水域');
+  const baseWays: { id: number; coords: Coord[] }[] = [];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const s = S + ((N - S) * r) / ROWS, n = S + ((N - S) * (r + 1)) / ROWS;
+    const w = W + ((E - W) * c) / COLS, e = W + ((E - W) * (c + 1)) / COLS;
+    const bb = `${s.toFixed(5)},${w.toFixed(5)},${n.toFixed(5)},${e.toFixed(5)}`;
+    const tag = `tile-${r}-${c}`;
+    const all = await cached(`overpass/${tag}-all.json`, () => overpass(
+      `[out:json][timeout:900][bbox:${bb}];way["highway"~"^(${FETCH_TYPES.join('|')})$"];out skel geom;`,
+      `${tag} 全部道路`), REFRESH);
+    for (const el of all.elements) {
+      if (el.type === 'way' && el.geometry?.length >= 2) baseWays.push({ id: el.id, coords: el.geometry.map((g: any) => [g.lon, g.lat] as Coord) });
+    }
+  }
+  const waterRaw = await cached('overpass/water.json', () => overpass(
+    `[out:json][timeout:900][bbox:${S.toFixed(5)},${W.toFixed(5)},${N.toFixed(5)},${E.toFixed(5)}];` +
+    `(way["natural"="water"];relation["natural"="water"];way["waterway"="riverbank"];relation["waterway"="riverbank"];way["water"="river"];relation["water"="river"];);out geom;`,
+    '水域'), REFRESH);
+  console.log(`   底層路網 ${baseWays.length} 條 way；水域 ${waterRaw.elements.length} 筆`);
+  // 每個座標點屬於哪些 way，用來判斷一段路有沒有接到別的路
+  const vkey = (c: Coord) => c[0].toFixed(7) + ',' + c[1].toFixed(7);
+  const vtxWays = new Map<string, number[]>();
+  for (const w of baseWays) for (const c of w.coords) {
+    const k = vkey(c);
+    const arr = vtxWays.get(k);
+    if (!arr) vtxWays.set(k, [w.id]);
+    else if (!arr.includes(w.id)) arr.push(w.id);
+  }
+
   // 3. 逐條 way：改名、排除、算所屬區 ----------------------------------------
   console.log('3. 套用規則與 overrides.json');
   const excludeWays = new Set(overrides.excludeWays.map(Number));
@@ -446,7 +606,7 @@ async function main() {
     excluded.set(reason, e);
   };
   let outOfArea = 0, multiValue = 0, renamedByOverride = 0, serviceRescued = 0, boundaryAdded = 0, sameDistrictMerged = 0;
-  let svcDropped = 0, fragDropped = 0;
+  let svcDropped = 0, fragDropped = 0, tinyDropped = 0, dualMoved = 0;
   const outsideSample: Coord[] = [];
   const kept: WayRec[] = [];
   for (const el of rawWays.values()) {
@@ -491,7 +651,11 @@ async function main() {
       if (/道路$/.test(bk) && !officialAll.has(bk)) reason = '道路泛稱（產業道路、聯外道路、無名道路等，官方路名資料沒有）';
     }
     if (reason) { addExcluded(reason, name); continue; }
-    kept.push({ id: el.id, name, key, hw, en: el.tags['name:en'], coords, len, credit });
+    kept.push({
+      id: el.id, name, key, hw, en: el.tags['name:en'], coords, len, credit,
+      ow: el.tags.oneway === '-1' ? -1 : /^(yes|1|true)$/.test(el.tags.oneway ?? '') ? 1 : 0,
+      rb: /roundabout|circular/.test(el.tags.junction ?? ''),
+    });
   }
   let unnamedInArea = 0;
   for (const [, c] of unnamedIds) {
@@ -595,7 +759,29 @@ async function main() {
       const dset = new Set(ps.flatMap((p) => p.ds));
       const ds = districts.map((d) => d.name).filter((n) => dset.has(n));
       const total = ps.reduce((n, p) => n + p.total, 0);
-      const lines = mergeLines(cws.map((w) => w.coords)).map((l) => simplify(l, SIMPLIFY_TOL_M));
+      // 碎線段：端點相連的 way 算一組，整組不到 30 公尺、又沒接到任何其他路的，刪掉
+      const cu = new UnionFind(cws.length);
+      const endAt = new Map<string, number>();
+      cws.forEach((w, i) => {
+        for (const c of [w.coords[0], w.coords[w.coords.length - 1]]) {
+          const k = vkey(c), j = endAt.get(k);
+          if (j === undefined) endAt.set(k, i); else cu.union(i, j);
+        }
+      });
+      const comps = new Map<number, WayRec[]>();
+      cws.forEach((w, i) => { const r = cu.find(i); comps.set(r, [...(comps.get(r) ?? []), w]); });
+      const live: WayRec[] = [];
+      for (const comp of comps.values()) {
+        const ids = new Set(comp.map((w) => w.id));
+        const clen = comp.reduce((n, w) => n + lineLen(w.coords), 0);
+        const touches = comp.some((w) => w.coords.some((c) => (vtxWays.get(vkey(c)) ?? []).some((id) => !ids.has(id))));
+        if (clen < TINY_M && !touches) { tinyDropped += comp.length; continue; }
+        live.push(...comp);
+      }
+      if (!live.length) continue;
+      const geom = live.map((w) => ({ coords: w.coords.slice(), ow: w.ow, rb: w.rb }));
+      dualMoved += collapseDual(geom, DUAL_TOL_M);
+      const lines = joinGaps(mergeLines(dropCovered(geom.map((g) => g.coords), 3)), GAP_TOL_M);
       let cx = 0, cy = 0, n = 0;
       for (const l of lines) for (const c of l) { cx += c[0]; cy += c[1]; n++; }
       roads.push({
@@ -639,11 +825,50 @@ async function main() {
       geometry: { type: 'MultiLineString', coordinates: r.lines.map((l) => l.map(([x, y]) => [round(x), round(y)])) },
     })),
   };
+  // 水域：河面、湖面從區的範圍扣掉，畫出來直接露出背景色；區界沿著新的邊緣畫
+  const waterGJ = osmtogeojson(waterRaw as any) as FeatureCollection;
+  const waters = waterGJ.features
+    .filter((f) => f.geometry && (f.geometry.type === 'Polygon' || f.geometry.type === 'MultiPolygon'))
+    .filter((f) => turfArea(f as any) >= WATER_MIN_M2)
+    .map((f) => turfSimplify(f as any, { tolerance: 0.00002, highQuality: false }) as Feature<Polygon | MultiPolygon>);
+  const wBoxes = waters.map((f) => turfBbox(f as any));
+  let waterCut = 0;
+  const landGeom = (d: District): Polygon | MultiPolygon => {
+    const hits = waters.filter((_, i) => {
+      const b = wBoxes[i];
+      return !(b[0] > d.bbox[2] || b[2] < d.bbox[0] || b[1] > d.bbox[3] || b[3] < d.bbox[1]);
+    });
+    if (!hits.length) return d.feature.geometry;
+    try {
+      const diff = turfDifference(featureCollection([d.feature as any, ...hits]));
+      if (!diff) return d.feature.geometry;
+      waterCut++;
+      return diff.geometry as Polygon | MultiPolygon;
+    } catch (err) {
+      console.log(`   ${d.name} 扣水域失敗：${(err as Error).message}`);
+      return d.feature.geometry;
+    }
+  };
   const districtFC: FeatureCollection = {
     type: 'FeatureCollection',
-    features: districts.map((d) => ({ type: 'Feature', id: d.idx, properties: { n: d.name }, geometry: d.feature.geometry })),
+    features: districts.map((d) => ({ type: 'Feature', id: d.idx, properties: { n: d.name }, geometry: landGeom(d) })),
   };
-  const topo = topology({ roads: roadFC, districts: districtFC } as any, 1e5);
+  console.log(`   水域 ${waters.length} 塊（≥ ${WATER_MIN_M2 / 10000} 公頃），扣掉水域的區：${waterCut}`);
+  // 保留拓樸的簡化：所有道路一起轉 TopoJSON，共用的點（路口）是弧線端點，不會被簡化掉
+  const simplifyAll = (objs: Record<string, FeatureCollection>, minW = SIMPLIFY_MIN_W, q = 1e5) =>
+    quantize(simplifyTopo(presimplify(topology(objs as any) as any), minW) as any, q);
+  const topo = simplifyAll({ roads: roadFC, districts: districtFC });
+
+  // 底層路網：所有道路（含巷弄、沒名字的），只畫極淡的線，不算題目；另存一個檔，地圖載好後才載
+  const inArea = (cs: Coord[]) => {
+    const m = cs[Math.floor(cs.length / 2)];
+    return districts.some((d) => m[0] >= d.bbox[0] && m[0] <= d.bbox[2] && m[1] >= d.bbox[1] && m[1] <= d.bbox[3] && pointInDistrict(d, m[0], m[1]));
+  };
+  const baseLines = mergeLines(baseWays.filter((w) => inArea(w.coords)).map((w) => w.coords));
+  const baseTopo = simplifyAll({
+    net: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: baseLines } }] },
+  } as any, 3e-9, 4e4); // 只是背景，簡化多一點、精度約 2 公尺就夠
+  await writeFile(path.join(OUT, 'base.topo.json'), JSON.stringify(baseTopo));
   await writeFile(path.join(OUT, 'map.topo.json'), JSON.stringify(topo));
 
   const aliases: Record<string, string> = {};
@@ -712,8 +937,11 @@ async function main() {
   log(`  沿區界的路，依官方資料補上隔壁區：${boundaryAdded} 次`);
   log(`  同名、經過同一區、但中間斷開（隧道、高架被排除等）→ 合成一條：${sameDistrictMerged} 段`);
   log(`  只有 service 路段、同區已有同名主路（停車場、側車道）→ 略過：${svcDropped} 段`);
+  log(`  接好後不到 ${TINY_M} 公尺、沒接到任何其他路的碎線段 → 刪掉：${tinyDropped} 條 way`);
+  log(`  雙線道路（分隔島兩側、慢車道）合到中心線：移動 ${dualMoved} 個點`);
   log(`  不到 ${FRAGMENT_M} 公尺的零碎小段（同區有更長的同名路，或官方這區沒有）→ 略過：${fragDropped} 段`);
   log('');
+  log(`底層路網 base.topo.json ${(Buffer.byteLength(JSON.stringify(baseTopo)) / 1e6).toFixed(2)} MB（縮放 13 以上才顯示）`);
   log(`輸出檔案大小：map.topo.json ${(sizeTopo / 1e6).toFixed(2)} MB、roads-index.json ${(sizeIdx / 1e6).toFixed(2)} MB，合計 ${((sizeTopo + sizeIdx) / 1e6).toFixed(2)} MB`);
   log(`耗時 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
 

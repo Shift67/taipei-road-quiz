@@ -350,3 +350,19 @@ summary.side-label { cursor: pointer; min-height: 44px; }
   .sign-pop { animation: none; }
   .bar-fill { transition: none; }
 }
+
+/* ---------------------------------------------------------------- v2 */
+.tb-submit { min-height: 44px; padding: 0 14px; font-weight: 700; border-color: var(--ink); }
+.side-top { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+.side-top-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.side-submit { min-height: 44px; min-width: 96px; }
+.toggle { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 14px; cursor: pointer; }
+.toggle input { width: 20px; height: 20px; accent-color: var(--sign); }
+.mgroup summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+.road-card .maplibregl-popup-content { padding: 10px 28px 10px 12px; border-radius: var(--radius); font-family: var(--font-ui); }
+.card-name { font-weight: 700; font-size: 16px; }
+.card-seg { font-weight: 400; font-size: 13px; color: var(--ink-2); margin-left: 6px; }
+.card-meta { font-size: 13px; color: var(--ink-2); margin-top: 2px; }
+.card-status { font-size: 13px; font-weight: 700; margin-top: 6px; }
+.card-ok { color: var(--sign); }
+.card-miss { color: #d9480f; }

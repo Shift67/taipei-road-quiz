@@ -175,6 +175,11 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers,
       return h('div', { class: 'opt' }, h('div', { class: 'opt-label' }, label), wrap);
     };
 
+    const flyToggle = () => {
+      const cb = h('input', { type: 'checkbox', checked: store.prefs().autoFly ?? true }) as HTMLInputElement;
+      cb.addEventListener('change', () => store.savePrefs({ autoFly: cb.checked }));
+      return h('label', { class: 'toggle' }, cb, '答對後自動飛過去');
+    };
     const options = m === 'free'
       ? seg<number>('計時', [{ v: 0, t: '不計時' }, { v: 10, t: '10 分' }, { v: 20, t: '20 分' }, { v: 30, t: '30 分' }],
         () => timeLimitMin, (v) => (timeLimitMin = v))
@@ -197,6 +202,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers,
       h('section', { class: 'step' },
         h('h2', { class: 'step-title' }, h('span', { class: 'mono step-no' }, '3'), '設定'),
         options,
+        m === 'free' ? flyToggle() : null,
       ),
       h('div', { class: 'start-bar' }, summary, startBtn),
     );

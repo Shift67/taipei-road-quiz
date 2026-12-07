@@ -98,7 +98,14 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   const tbProgress = h('div', { class: 'tb-progress mono' });
   const tbTimer = h('div', { class: 'tb-timer mono' });
   const menuBtn = h('button', { class: 'btn tb-menu', onclick: () => openSide(true) }, mode === 'free' ? '進度' : '清單');
-  const topbar = h('div', { class: 'topbar' }, tbProgress, tbTimer, menuBtn);
+  // 交卷：手機放在頂部右側，iPad／桌機放在側欄最上方（跟「已答」同一區）
+  const confirmSubmit = () => {
+    const left = pool.length - answered.size;
+    if (!window.confirm(`確定交卷？還有 ${fmtInt(left)} 條沒答`)) { refocus(); return; }
+    endFree('gaveup');
+  };
+  const tbSubmit = h('button', { class: 'btn tb-submit', onclick: confirmSubmit }, '交卷');
+  const topbar = h('div', { class: 'topbar' }, tbProgress, tbTimer, mode === 'free' ? tbSubmit : null, menuBtn);
   const qbar = h('div', { class: 'qbar' });
   const feedback = new Feedback();
   const input = h('input', {
@@ -112,7 +119,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   const form = h('form', { class: 'input-row', onsubmit: (e: Event) => { e.preventDefault(); submit(); } });
   if (mode !== 'locate') form.append(input, submitBtn);
   if (mode !== 'free') form.append(skipBtn, nextBtn);
-  [submitBtn, skipBtn, nextBtn, fitBtn, menuBtn].forEach(keepFocus);
+  [submitBtn, skipBtn, nextBtn, fitBtn, menuBtn, tbSubmit].forEach(keepFocus);
   const endRow = h('div', { class: 'input-row end-row', hidden: true },
     h('button', { class: 'btn btn-primary', type: 'button', onclick: () => handlers.onRestart(configOf(session)) }, '再玩一次'),
     h('button', { class: 'btn', type: 'button', onclick: () => handlers.onExit() }, '回開始畫面'),
@@ -148,6 +155,21 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   qm.setPool(session.districts, poolIds).then(() => {
     restoreMap();
   });
+  // 飛到一條路：下面扣掉鍵盤、輸入列、路名牌擋住的高度，路才會落在看得到的地方
+  const visiblePad = () => {
+    const rect = mapEl.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const viewBottom = vv ? vv.offsetTop + vv.height : window.innerHeight; // 鍵盤上緣
+    const dockTop = dock.getBoundingClientRect().top; // 輸入列上緣
+    const covered = Math.max(0, rect.bottom - Math.min(viewBottom, dockTop));
+    const fbH = feedback.el.getBoundingClientRect().height;
+    return { top: 24, left: 24, right: 24, bottom: covered + (fbH ? fbH + 8 : 0) + 24 };
+  };
+  const flyTo = (r: RoadEntry) => {
+    qm.flyToRoad(r.id, visiblePad());
+    qm.flash([r.id]);
+  };
+  let autoFly = store.prefs().autoFly ?? true;
   const initial = districtBounds(data, session.districts);
   qm.map.jumpTo(qm.map.cameraForBounds([[initial[0], initial[1]], [initial[2], initial[3]]], { padding: 24 }) ?? {});
 
@@ -273,9 +295,14 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const b = h('button', {
       class: 'item',
       onclick: () => {
-        qm.focus([{ id: r.id, kind }]);
-        qm.fitRoads([r.id], { animate: true, context: 0.12 });
         if (!isWide()) openSide(false);
+        if (mode === 'free' && kind === 'correct') {
+          qm.focus([]);
+          requestAnimationFrame(() => flyTo(r));
+        } else {
+          qm.focus([{ id: r.id, kind }]);
+          requestAnimationFrame(() => { qm.flyToRoad(r.id, visiblePad()); qm.flash([r.id]); });
+        }
       },
     }, h('span', { class: 'item-name' }, r.name), h('span', { class: 'item-meta' }, extra ?? r.districts.join('、')));
     keepFocus(b);
@@ -309,29 +336,26 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
         h('button', { class: 'btn', onclick: () => handlers.onExit() }, '回開始畫面'),
       );
     } else {
-      let armed = false;
-      const give = h('button', {
-        class: 'btn',
-        onclick: () => {
-          if (!armed) { armed = true; give.textContent = '確定放棄？再按一次'; give.classList.add('btn-armed'); return; }
-          endFree('gaveup');
-        },
-      }, '放棄，看答案');
-      keepFocus(give);
+      const fly = h('input', { type: 'checkbox', checked: autoFly }) as HTMLInputElement;
+      fly.addEventListener('change', () => { autoFly = fly.checked; store.savePrefs({ autoFly }); refocus(); });
       const leave = h('button', { class: 'btn btn-quiet', onclick: () => { persist(); handlers.onExit(); } }, '離開（進度會保留）');
-      freeSide.actions.append(give, leave);
+      freeSide.actions.append(h('label', { class: 'toggle' }, fly, '答對後自動飛過去'), leave);
     }
   };
 
   const buildFreeSide = () => {
     clear(sideBody);
     const st = session.free!;
-    const head = h('section', { class: 'side-sec' },
+    const sideSubmit = st.ended ? null : h('button', { class: 'btn btn-primary side-submit', onclick: confirmSubmit }, '交卷');
+    if (sideSubmit) keepFocus(sideSubmit);
+    const head = h('section', { class: 'side-sec side-top' },
       h('div', { class: 'side-label' }, '已答', st.timeLimitMin ? h('span', { class: 'side-timer' }, '剩下 ', sideTimer) : h('span', { class: 'side-timer' }, sideTimer)),
-      freeSide.big, freeSide.pct, freeSide.bar,
+      h('div', { class: 'side-top-row' }, h('div', {}, freeSide.big, freeSide.pct), sideSubmit),
+      freeSide.bar,
     );
-    const dist = h('details', { class: 'side-sec', open: session.districts.length <= 6 },
-      h('summary', { class: 'side-label' }, `各區（${session.districts.length}）`), freeSide.districts);
+    // 各區進度：交卷前後都一直顯示（已答／總數／百分比）
+    const dist = h('section', { class: 'side-sec' },
+      h('div', { class: 'side-label' }, `各區（${session.districts.length}）`), freeSide.districts);
     sideBody.append(head, dist);
     if (st.ended) sideBody.append(missedSection());
     sideBody.append(
@@ -344,17 +368,17 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   const missedSection = () => {
     const missed = pool.filter((r) => !answered.has(r.id));
     const st = session.free!;
-    const title = st.ended === 'done' ? '全部答完了' : st.ended === 'timeup' ? '時間到' : '已放棄';
+    const title = st.ended === 'done' ? '全部答完了' : st.ended === 'timeup' ? '時間到' : '已交卷';
     const sec = h('section', { class: 'side-sec result-sec' },
       h('div', { class: 'result-title' }, title),
-      h('div', { class: 'result-line' }, '沒答到 ', h('span', { class: 'mono' }, fmtInt(missed.length)), ' 條，地圖上深色的線就是。點清單可以飛過去看。'),
+      h('div', { class: 'result-line' }, '沒答到 ', h('span', { class: 'mono' }, fmtInt(missed.length)), ' 條，地圖上橘紅色的線就是，路名直接寫在線上。點下面的區展開，點路名飛過去。'),
     );
     // 依區分組，每組可展開
     for (const d of session.districts) {
       const list = missed.filter((r) => r.districts.includes(d));
       if (!list.length) continue;
       const ul = h('ul', { class: 'mlist' });
-      const det = h('details', { class: 'mgroup' }, h('summary', {}, d, h('span', { class: 'mono' }, ` ${list.length}`)), ul);
+      const det = h('details', { class: 'mgroup' }, h('summary', {}, `${d} 沒答到 `, h('span', { class: 'mono' }, fmtInt(list.length)), ' 條'), ul);
       det.addEventListener('toggle', () => {
         if (det.open && !ul.childElementCount) {
           list.slice().sort((a, b) => a.key.localeCompare(b.key, 'zh-Hant'))
@@ -375,7 +399,9 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     qm.setState(missed, 'missed');
     input.disabled = true;
     submitBtn.disabled = true;
-    feedback.text([why === 'done' ? '全部答完了。' : why === 'timeup' ? '時間到。' : '已放棄。', `答出 ${fmtInt(answered.size)} / ${fmtInt(pool.length)}`], 'info');
+    feedback.text([why === 'done' ? '全部答完了。' : why === 'timeup' ? '時間到。' : '已交卷。', `答出 ${fmtInt(answered.size)} / ${fmtInt(pool.length)}`], 'info', 4000);
+    tbSubmit.hidden = true;
+    qm.showLabels();
     store.pushHistory({
       mode, districts: session.districts.length, label: districtSummary(session.districts, data.districts.length),
       correct: answered.size, total: pool.length, at: Date.now(), ms: Math.round(session.elapsedMs),
@@ -394,12 +420,13 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     st.answered = [...answered];
     st.log.unshift(r.id);
     qm.setState([r.id], 'answered');
-    qm.flash([r.id]);
     const en = r.en ?? matcher.roadsWithKey(r.key).find((o) => o.en)?.en;
     const notes: string[] = [];
     if (r.segs.length > 1) notes.push(segRange(r.segs));
     if (matcher.countKey(r.key) > 1) notes.push(placeLabel(r));
     feedback.sign(r.name, en, notes.join('・') || undefined);
+    // 路名牌出現之後再算留白，飛過去的路才不會被路名牌擋住
+    if (autoFly) flyTo(r); else qm.flash([r.id]);
     renderFree();
     persist();
     if (answered.size === pool.length) endFree('done');
@@ -721,6 +748,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     qm.setState(q.results.filter((r) => r.ok).map((r) => r.id), 'answered');
     qm.setState(q.results.filter((r) => !r.ok).map((r) => r.id), 'missed');
     qm.fitAll(true);
+    qm.showLabels();
     feedback.reset();
     renderQbar();
     buildQuizSide();
@@ -740,7 +768,32 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     refocus();
   }
 
+  // 交卷後點任何一條路：小卡寫完整路名、所屬區、有沒有答到
+  qm.map.on('click', (e) => {
+    if (!ended()) return;
+    const hit = qm.nearestRoad(e.point.x, e.point.y, isCoarse() ? 18 : 12);
+    if (!hit) return;
+    const r = data.byId.get(hit.id);
+    if (!r) return;
+    let status: string, cls: string;
+    if (mode === 'free') {
+      const ok = answered.has(r.id);
+      status = ok ? '答到了' : '沒答到'; cls = ok ? 'card-ok' : 'card-miss';
+    } else {
+      const res = session.quiz!.results.find((x) => x.id === r.id);
+      status = !res ? '這局沒考這條' : res.ok ? '答對' : res.skipped ? '跳過' : '答錯';
+      cls = !res ? '' : res.ok ? 'card-ok' : 'card-miss';
+    }
+    const seg = segRange(r.segs);
+    qm.showCard([e.lngLat.lng, e.lngLat.lat], h('div', { class: 'card' },
+      h('div', { class: 'card-name' }, r.name, seg ? h('span', { class: 'card-seg' }, seg) : null),
+      h('div', { class: 'card-meta' }, r.districts.join('、')),
+      h('div', { class: `card-status ${cls}` }, status),
+    ));
+  });
+
   function restoreMap() {
+    if ((mode === 'free' && session.free!.ended) || (mode !== 'free' && session.quiz!.ended)) qm.showLabels();
     if (mode === 'free') {
       qm.setState(answered, 'answered');
       if (session.free!.ended) qm.setState(poolIds.filter((id) => !answered.has(id)), 'missed');
@@ -755,7 +808,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
 
   if (mode === 'free') {
     buildFreeSide();
-    if (session.free!.ended) { input.disabled = true; submitBtn.disabled = true; showEndRow(); }
+    if (session.free!.ended) { input.disabled = true; submitBtn.disabled = true; tbSubmit.hidden = true; showEndRow(); }
   } else {
     buildQuizSide();
     renderQbar();

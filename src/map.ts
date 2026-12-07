@@ -1,4 +1,5 @@
-import { Map as MLMap, setWorkerUrl, type GeoJSONSource, type ExpressionSpecification } from 'maplibre-gl';
+import { Map as MLMap, Popup, setWorkerUrl, type GeoJSONSource, type ExpressionSpecification } from 'maplibre-gl';
+import { feature as topoFeature } from 'topojson-client';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Feature, FeatureCollection, MultiLineString } from 'geojson';
@@ -7,10 +8,13 @@ import { roadBounds, unionBounds, districtBounds, type Bounds, type GameData } f
 setWorkerUrl(workerUrl);
 
 // 地圖配色：只有路牌綠是重點色，其他都是中性灰
+// 背景色＝河面、海面、沒勾的區；勾選的區只多一層極淡的填色和細虛線區界
 export const COLORS = {
-  outside: '#e2e4e1',
-  districtFill: '#f6f7f5',
+  outside: '#eceeeb',
+  districtFill: '#f8f9f7',
   districtLine: '#a7aba7',
+  net: '#dcdfdb',
+  missed: '#d9480f',
   road: '#b3b7b3',
   roadMajor: '#9fa49f',
   answered: '#0a6a3f',
@@ -42,7 +46,7 @@ export class QuizMap {
     this.data = data;
     this.map = new MLMap({
       container,
-      // 不載入任何底圖圖磚（底圖一定有路名），只有純色背景，也沒有 glyphs，所以畫不出任何文字
+      // 不載入任何底圖圖磚（底圖一定有路名），只有純色背景，也沒有 glyphs，所以交卷前畫不出任何文字
       style: {
         version: 8,
         sources: {},
@@ -57,6 +61,8 @@ export class QuizMap {
       renderWorldCopies: false,
       attributionControl: { customAttribution: '道路 © OpenStreetMap contributors｜區界 內政部' },
       fadeDuration: 0,
+      // 交卷後的路名：中文用系統字型在本機畫，glyphs 只處理英數
+      localIdeographFontFamily: "'PingFang TC', 'Noto Sans TC', 'Microsoft JhengHei', 'Noto Sans CJK TC', sans-serif",
     });
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disable();
@@ -77,10 +83,18 @@ export class QuizMap {
     m.addSource('focus', { type: 'geojson', data: EMPTY });
     m.addSource('flash', { type: 'geojson', data: EMPTY });
 
+    m.addSource('net', { type: 'geojson', data: EMPTY, tolerance: 0.4 });
     m.addLayer({ id: 'district-fill', type: 'fill', source: 'districts', paint: { 'fill-color': COLORS.districtFill } });
+    // 底層路網：所有道路（含巷弄、沒名字的）極淡細線，不可點、不算題目；縮放 13 以上才畫，手機才不會卡
+    m.addLayer({
+      id: 'net', type: 'line', source: 'net', minzoom: 13,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': COLORS.net, 'line-width': ['interpolate', ['exponential', 1.6], ['zoom'], 13, 0.5, 16, 1.6, 18, 4] },
+    });
     m.addLayer({
       id: 'district-line', type: 'line', source: 'districts',
-      paint: { 'line-color': COLORS.districtLine, 'line-width': ['interpolate', ['linear'], ['zoom'], 9, 0.6, 14, 1.4], 'line-dasharray': [3, 2] },
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': COLORS.districtLine, 'line-width': ['interpolate', ['linear'], ['zoom'], 9, 0.5, 14, 1.1], 'line-dasharray': [3, 2] },
     });
     // 所有題目道路：很淡的灰線
     m.addLayer({
@@ -97,14 +111,12 @@ export class QuizMap {
       id: 'roads-state', type: 'line', source: 'roads',
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: {
-        'line-color': ['case', ['boolean', ['feature-state', 'answered'], false], COLORS.answered, COLORS.ink],
-        // 已答粗一點；沒答到的細一點、淡一點，被點到的那條（focus 圖層）才看得出來
-        'line-width': widthExpr(
-          ['case', ['boolean', ['feature-state', 'answered'], false], 1.5, 1.1],
-          ['case', ['boolean', ['feature-state', 'answered'], false], 0.8, 0.3]),
+        'line-color': ['case', ['boolean', ['feature-state', 'answered'], false], COLORS.answered, COLORS.missed],
+        // 已答＝綠、沒答到＝橘紅，一眼分得出來
+        'line-width': widthExpr(1.5, 0.8),
         'line-opacity': ['case',
           ['boolean', ['feature-state', 'answered'], false], 1,
-          ['boolean', ['feature-state', 'missed'], false], 0.6,
+          ['boolean', ['feature-state', 'missed'], false], 0.9,
           0],
       },
     });
@@ -112,7 +124,7 @@ export class QuizMap {
     m.addLayer({
       id: 'flash', type: 'line', source: 'flash',
       layout: { 'line-cap': 'round', 'line-join': 'round' },
-      paint: { 'line-color': COLORS.answered, 'line-width': 14, 'line-opacity': 0, 'line-blur': 2 },
+      paint: { 'line-color': COLORS.answered, 'line-width': 4, 'line-opacity': 0 },
     });
     // 目前題目／正確答案／你點到的路
     m.addLayer({
@@ -135,6 +147,65 @@ export class QuizMap {
       layout: { 'line-join': 'round' },
       paint: { 'line-color': COLORS.ink, 'line-width': widthExpr(1.2, 1.6), 'line-dasharray': [2.2, 1.4] },
     });
+    this.loadNet();
+  }
+
+  /** 底層路網另外一個檔，地圖好了才載，不拖慢開局 */
+  private async loadNet() {
+    try {
+      const res = await fetch(`${import.meta.env.BASE_URL}data/base.topo.json`);
+      if (!res.ok) return;
+      const topo = await res.json();
+      const fc = topoFeature(topo, topo.objects.net) as any;
+      (this.map.getSource('net') as GeoJSONSource | undefined)?.setData(fc);
+    } catch { /* 底層路網只是裝飾，載不到就算了 */ }
+  }
+
+  /**
+   * 交卷後：每條題目道路直接在線上顯示路名。只有這時候才設定 glyphs、加文字圖層，
+   * 交卷前地圖上不會有任何文字。縮小時先藏次要道路的名字。
+   */
+  showLabels() {
+    const m = this.map;
+    if (m.getLayer('labels-0')) return;
+    const base = new URL(import.meta.env.BASE_URL, location.href).href;
+    m.setGlyphs(base + 'fonts/{fontstack}/{range}.pbf');
+    const tiers: [string, ExpressionSpecification, number][] = [
+      ['labels-0', ['>=', ['get', 'c'], 2], 10.5],
+      ['labels-1', ['==', ['get', 'c'], 1], 13],
+      ['labels-2', ['==', ['get', 'c'], 0], 14.2],
+    ];
+    for (const [id, filter, minzoom] of tiers) {
+      m.addLayer({
+        id, type: 'symbol', source: 'roads', filter, minzoom,
+        layout: {
+          'symbol-placement': 'line',
+          'text-field': ['get', 'n'],
+          'text-font': ['sans'],
+          'text-size': ['interpolate', ['linear'], ['zoom'], 11, 11, 16, 14, 18, 16],
+          'text-letter-spacing': 0.08,
+          'text-max-angle': 35,
+          'symbol-spacing': 280,
+          'text-padding': 6,
+          'symbol-sort-key': ['-', 3, ['get', 'c']],
+        },
+        paint: {
+          'text-color': ['case',
+            ['boolean', ['feature-state', 'answered'], false], COLORS.answered,
+            ['boolean', ['feature-state', 'missed'], false], COLORS.missed,
+            COLORS.ink],
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 1.6,
+        },
+      });
+    }
+  }
+
+  private popup: Popup | null = null;
+  /** 交卷後點路跳出的小卡 */
+  showCard(lngLat: [number, number], el: HTMLElement) {
+    this.popup?.remove();
+    this.popup = new Popup({ closeButton: true, maxWidth: '260px', className: 'road-card' }).setLngLat(lngLat).setDOMContent(el).addTo(this.map);
   }
 
   /** 設定這一局的區域與題目道路 */
@@ -144,7 +215,11 @@ export class QuizMap {
     this.poolIds = ids;
     const dfs = districtNames.map((n) => this.data.districtFeatures.get(n)).filter(Boolean) as Feature[];
     (this.map.getSource('districts') as GeoJSONSource).setData({ type: 'FeatureCollection', features: dfs });
-    const rfs = ids.map((id) => this.data.roadFeatures.get(id)).filter(Boolean) as Feature<MultiLineString>[];
+    const rfs = ids.flatMap((id) => {
+      const f = this.data.roadFeatures.get(id);
+      // n：交卷後的路名圖層用（交卷前沒有文字圖層，不會畫出來）
+      return f ? [{ ...f, properties: { ...f.properties, n: this.data.byId.get(id)?.name ?? '' } }] : [];
+    }) as Feature<MultiLineString>[];
     (this.map.getSource('roads') as GeoJSONSource).setData({ type: 'FeatureCollection', features: rfs });
     this.clearStates();
     this.focus([]);
@@ -173,7 +248,7 @@ export class QuizMap {
     src.setData({ type: 'FeatureCollection', features });
   }
 
-  /** 答對的路亮起來：一道綠光從寬變窄後消失 */
+  /** 剛答對的路閃一下：線寬放大再縮回，1 秒後變回一般已答狀態 */
   flash(ids: number[]) {
     const src = this.map.getSource('flash') as GeoJSONSource | undefined;
     if (!src || !ids.length) return;
@@ -181,16 +256,34 @@ export class QuizMap {
     src.setData({ type: 'FeatureCollection', features });
     cancelAnimationFrame(this.flashTimer);
     const t0 = performance.now();
-    const D = 900;
+    const D = 1000;
     const step = (t: number) => {
       const p = Math.min(1, (t - t0) / D);
-      const ease = 1 - Math.pow(1 - p, 3);
-      this.map.setPaintProperty('flash', 'line-opacity', 0.55 * (1 - ease));
-      this.map.setPaintProperty('flash', 'line-width', 22 - 14 * ease);
+      const z = this.map.getZoom();
+      const w0 = Math.max(2, Math.min(8, (z - 9) * 0.6 + 2));
+      this.map.setPaintProperty('flash', 'line-width', w0 + 9 * Math.sin(Math.PI * Math.min(1, p * 1.25)));
+      this.map.setPaintProperty('flash', 'line-opacity', p < 0.8 ? 1 : (1 - p) / 0.2);
       if (p < 1) this.flashTimer = requestAnimationFrame(step);
       else src.setData(EMPTY);
     };
     this.flashTimer = requestAnimationFrame(step);
+  }
+
+  /**
+   * 飛到一條路（0.6 秒內）。pad 是四邊要留的螢幕像素：
+   * 下面要扣掉鍵盤、輸入列、路名牌擋住的高度，路才會落在看得到的地方。
+   */
+  flyToRoad(id: number, pad: { top: number; bottom: number; left: number; right: number }) {
+    const b = roadBounds(this.data, id);
+    if (!isFinite(b[0])) return;
+    const c = this.map.getContainer();
+    const p = { ...pad };
+    // 留白太大（畫面很小）時等比例縮小，至少留 40px 給路
+    const sx = (c.clientWidth - 40) / Math.max(1, p.left + p.right);
+    const sy = (c.clientHeight - 40) / Math.max(1, p.top + p.bottom);
+    if (sx < 1) { p.left *= sx; p.right *= sx; }
+    if (sy < 1) { p.top *= sy; p.bottom *= sy; }
+    this.map.fitBounds([[b[0], b[1]], [b[2], b[3]]], { padding: p, maxZoom: 16, duration: 600, essential: true });
   }
 
   private padding(extra = 0) {
