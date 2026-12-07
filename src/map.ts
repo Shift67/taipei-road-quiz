@@ -18,9 +18,11 @@ export const COLORS = {
   roadMajor: '#9fa49f',
   answered: '#0a6a3f',
   ink: '#1f2422',
+  /** 答錯：你打的、你點到的路，紅色 */
+  wrong: '#d0021b',
 };
 
-export type FocusKind = 'target' | 'correct' | 'wrong' | 'pick';
+export type FocusKind = 'target' | 'correct' | 'wrong';
 
 const EMPTY: FeatureCollection = { type: 'FeatureCollection', features: [] };
 
@@ -144,19 +146,12 @@ export class QuizMap {
     });
     m.addLayer({
       id: 'focus-line', type: 'line', source: 'focus',
-      filter: ['!=', ['get', 'k'], 'wrong'],
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: {
-        'line-color': ['match', ['get', 'k'], 'correct', COLORS.answered, COLORS.ink],
-        // pick：看名找路先選起來、還沒按確定的路，畫粗一點
-        'line-width': widthExpr(['match', ['get', 'k'], 'pick', 2.2, 1.8], ['match', ['get', 'k'], 'pick', 4, 2.4]),
+        // 正確答案綠色、你打錯／點錯的路紅色（旁邊另外用紅字寫路名）、題目深灰
+        'line-color': ['match', ['get', 'k'], 'correct', COLORS.answered, 'wrong', COLORS.wrong, COLORS.ink],
+        'line-width': widthExpr(1.8, 2.4),
       },
-    });
-    m.addLayer({
-      id: 'focus-wrong', type: 'line', source: 'focus',
-      filter: ['==', ['get', 'k'], 'wrong'],
-      layout: { 'line-join': 'round' },
-      paint: { 'line-color': COLORS.ink, 'line-width': widthExpr(1.2, 1.6), 'line-dasharray': [2.2, 1.4] },
     });
   }
 
@@ -307,14 +302,41 @@ export class QuizMap {
   }
 
   private markers: Record<string, Marker> = {};
-  /** 交叉路口：你點的位置（pick）、正確的路口（answer）。傳 null 移除 */
-  setMarker(kind: 'pick' | 'answer', lngLat: [number, number] | null) {
+  /** 交叉路口：你點的位置（pick）、正確的路口（answer）、你點到的別的路口（wrong，紅點）。傳 null 移除 */
+  setMarker(kind: 'pick' | 'answer' | 'wrong', lngLat: [number, number] | null) {
     this.markers[kind]?.remove();
     delete this.markers[kind];
     if (!lngLat) return;
     const el = document.createElement('div');
     el.className = `xmark xmark-${kind}`;
     this.markers[kind] = new Marker({ element: el }).setLngLat(lngLat).addTo(this.map);
+  }
+
+  private tags: Marker[] = [];
+  /** 地圖上的紅字標籤（答錯時寫出你打的、你點到的路名）。傳空陣列清掉 */
+  setTags(list: { lngLat: [number, number]; text: string }[]) {
+    for (const t of this.tags) t.remove();
+    this.tags = list.map(({ lngLat, text }) => {
+      const el = document.createElement('div');
+      el.className = 'map-tag';
+      el.textContent = text;
+      return new Marker({ element: el, anchor: 'bottom', offset: [0, -10] }).setLngLat(lngLat).addTo(this.map);
+    });
+  }
+
+  /** 一條路上適合放標籤的點：最長那段線的中間 */
+  roadMidpoint(id: number): [number, number] | null {
+    const f = this.data.roadFeatures.get(id);
+    if (!f) return null;
+    let best: number[][] = [];
+    for (const l of f.geometry.coordinates) if (l.length > best.length) best = l;
+    const p = best[Math.floor(best.length / 2)];
+    return p ? [p[0], p[1]] : null;
+  }
+
+  /** 經緯度 → 畫面座標 */
+  project(lngLat: [number, number]): { x: number; y: number } {
+    return this.map.project(lngLat);
   }
 
   /** 剛答對的路閃一下：線寬放大再縮回，1 秒後變回一般已答狀態 */
@@ -400,7 +422,7 @@ export class QuizMap {
       [[x - tolerance, y - tolerance], [x + tolerance, y + tolerance]],
       { layers: ['roads-base'] },
     );
-    let best: { id: number; dist: number } | null = null;
+    let best: { id: number; dist: number; rank: number } | null = null;
     const seen = new Set<number>();
     for (const f of feats) {
       const id = Number(f.id);
@@ -410,9 +432,11 @@ export class QuizMap {
       const full = this.data.roadFeatures.get(id);
       if (!full) continue;
       const d = this.screenDistance(full.geometry.coordinates, x, y);
-      if (!best || d < best.dist) best = { id, dist: d };
+      // 高架、快速道路常疊在平面道路正上方：差不多近時算平面道路
+      const rank = d + (this.data.byId.get(id)?.x ? 4 : 0);
+      if (!best || rank < best.rank) best = { id, dist: d, rank };
     }
-    return best && best.dist <= tolerance ? best : null;
+    return best && best.dist <= tolerance ? { id: best.id, dist: best.dist } : null;
   }
 
   private screenDistance(lines: number[][][], x: number, y: number): number {

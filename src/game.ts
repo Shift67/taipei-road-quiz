@@ -170,16 +170,13 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     placeholder: mode === 'free' ? '打路名' : '打出這條路的名字', 'aria-label': '路名',
   }) as HTMLInputElement;
   const submitBtn = h('button', { class: 'btn btn-primary', type: 'submit' }, '送出');
-  // 看名找路、交叉路口：先在地圖上選，再按確定（手機手指粗，避免點錯就送出）
-  const confirmBtn = h('button', { class: 'btn btn-primary', type: 'button', hidden: true, onclick: () => confirmPick() }, '確定');
   const skipBtn = h('button', { class: 'btn', type: 'button', onclick: () => skip() }, '跳過');
   const nextBtn = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => next() }, '下一題');
   const form = h('form', { class: 'input-row', autocomplete: 'off', onsubmit: (e: Event) => { e.preventDefault(); submit(); } });
   if (!pointing) form.append(input, submitBtn);
   if (quizLike) form.append(skipBtn);
-  if (pointing) form.append(confirmBtn);
   if (quizLike) form.append(nextBtn);
-  [submitBtn, skipBtn, nextBtn, fitBtn, mrtBtn, menuBtn, tbSubmit, confirmBtn].forEach(keepFocus);
+  [submitBtn, skipBtn, nextBtn, fitBtn, mrtBtn, menuBtn, tbSubmit].forEach(keepFocus);
   const endRow = h('div', { class: 'input-row end-row', hidden: true },
     h('button', { class: 'btn btn-primary', type: 'button', onclick: () => share() }, '分享成績'),
     session.daily ? null : h('button', { class: 'btn', type: 'button', onclick: restart }, '再玩一次'),
@@ -312,7 +309,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
       else refocus();
     } else if (e.key === 'Enter' && pointing) {
       e.preventDefault();
-      if (session.quiz!.revealed) next(); else confirmPick();
+      if (session.quiz!.revealed) next();
     }
   };
   document.addEventListener('keydown', onKey);
@@ -593,8 +590,10 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
 
   const resultMeta = (r: QResult) => {
     if (r.skipped) return '跳過';
-    if (mode === 'guess') return r.ok ? (r.hints ? `答對（看了 ${r.hints} 層提示）` : '答對') : `你打：${r.given ?? ''}`;
-    if (mode === 'cross') return r.ok ? `答對，差 ${r.clicked ?? 0} 公尺` : `差 ${fmtInt(r.clicked ?? 0)} 公尺`;
+    if (mode === 'guess') return r.ok ? (r.hints ? `答對（看了 ${r.hints} 層提示）` : '答對')
+      : `你打：${r.given ?? ''}${r.miss === 'outside' ? '（不在範圍）' : r.miss === 'none' ? '（沒有這條路）' : ''}`;
+    if (mode === 'cross') return r.ok ? `答對，差 ${r.clicked ?? 0} 公尺`
+      : r.other ? `你點到：${r.other.roads.map((id) => data.byId.get(id)?.name ?? '').join(' × ')}` : '附近沒有路口';
     if (r.ok) return '答對';
     if (r.clicked == null) return '點到空地';
     return `你點到：${data.byId.get(r.clicked)?.name ?? ''}`;
@@ -605,13 +604,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const b = h('button', {
       class: `item ${r.ok ? 'item-ok' : 'item-bad'}`,
       onclick: () => {
-        if (mode === 'cross') showCrossAnswer(r.id, null, r.ok, true);
-        else {
-          const items: { id: number; kind: 'target' | 'correct' | 'wrong' }[] = [{ id: r.id, kind: r.ok ? 'correct' : 'target' }];
-          if (mode === 'locate' && !r.ok && r.clicked != null) items.push({ id: r.clicked, kind: 'wrong' });
-          qm.focus(items);
-          qm.fitRoads(items.map((i) => i.id), { animate: true, context: 0.12 });
-        }
+        showResult(r, true, false);
         if (!isWide()) openSide(false);
       },
     },
@@ -662,7 +655,6 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     skipBtn.hidden = q.ended || q.revealed;
     nextBtn.hidden = q.ended || !q.revealed;
     submitBtn.hidden = q.ended || q.revealed;
-    confirmBtn.hidden = q.ended || q.revealed || (pick === null && crossPick === null);
     input.disabled = q.ended;
   };
 
@@ -744,38 +736,68 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     }
   };
 
-  // ---- 看名找路、交叉路口：先選再確定 ----------------------------------------
-  /** 看名找路：先選起來的路 */
-  let pick: number | null = null;
-  /** 交叉路口：點的位置 */
-  let crossPick: [number, number] | null = null;
-  const clearPick = () => {
-    pick = null; crossPick = null;
+  // ---- 看名找路、交叉路口：點下去就送出 ----------------------------------------
+  // 點擊和拖曳要分清楚：手指或滑鼠移動不到 8px、按住不到 300ms 才算點擊；雙指縮放、拖曳一律不算
+  const TAP_MOVE_PX = 8, TAP_MS = 300;
+  /** 揭曉後過一下才把鏡頭帶到正確答案（先看清楚自己點錯的地方） */
+  let flyTimer = 0;
+  const later = (fn: () => void, animate: boolean) => {
+    clearTimeout(flyTimer);
+    if (animate) flyTimer = window.setTimeout(fn, 900); else fn();
+  };
+  cleanups.push(() => clearTimeout(flyTimer));
+  const clearMarks = () => {
+    clearTimeout(flyTimer);
     qm.setMarker('pick', null);
+    qm.setMarker('wrong', null);
+    qm.setMarker('answer', null);
+    qm.setTags([]);
   };
 
-  const tapMap = (x: number, y: number, lngLat: [number, number]) => {
+  const tapMap = (x: number, y: number, lngLat: [number, number], touch: boolean) => {
     const q = session.quiz!;
     if (q.ended || q.revealed) return;
-    if (mode === 'cross') {
-      crossPick = lngLat;
-      qm.setMarker('pick', lngLat);
-      feedback.text(['按「確定」送出，或再點別的地方換位置'], 'hint');
-    } else {
-      const hit = qm.nearestRoad(x, y, isCoarse() ? 22 : 12);
-      if (!hit) {
-        pick = null;
-        qm.focus([]);
-        feedback.text(['這裡沒有題目裡的路，點靠近一點'], 'hint', 1800);
-      } else {
-        pick = hit.id;
-        // 不顯示路名：選起來的路如果寫名字，等於可以一條一條點來查答案
-        qm.focus([{ id: hit.id, kind: 'pick' }]);
-        feedback.text(['選了這條。按「確定」送出，或點別條換掉'], 'hint');
-      }
-    }
-    renderQuiz();
+    if (mode === 'cross') { answerCross(x, y, lngLat); return; }
+    // 附近（手機 18px、桌機 12px）沒有題目道路：不算答題，什麼都不做
+    const hit = qm.nearestRoad(x, y, touch ? 18 : 12);
+    if (!hit) return;
+    const r = current()!;
+    const ok = data.byId.get(hit.id)!.key === r.key;
+    record({ id: r.id, ok, clicked: hit.id, at: lngLat });
+    showResult(q.results.at(-1)!, true, true);
   };
+
+  if (pointing) {
+    const box = qm.map.getCanvasContainer();
+    const active = new Set<number>();
+    let g: { id: number; x: number; y: number; t: number; bad: boolean } | null = null;
+    box.addEventListener('pointerdown', (e) => {
+      active.add(e.pointerId);
+      if (active.size === 1) g = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), bad: false };
+      else if (g) g.bad = true; // 第二根手指：縮放，不算
+    });
+    box.addEventListener('pointermove', (e) => {
+      if (g && e.pointerId === g.id && Math.hypot(e.clientX - g.x, e.clientY - g.y) >= TAP_MOVE_PX) g.bad = true;
+    });
+    const end = (e: PointerEvent, cancel: boolean) => {
+      active.delete(e.pointerId);
+      const cur = g;
+      if (!cur) return;
+      if (e.pointerId === cur.id) {
+        const isTap = !cancel && !cur.bad && active.size === 0 && performance.now() - cur.t < TAP_MS
+          && Math.hypot(e.clientX - cur.x, e.clientY - cur.y) < TAP_MOVE_PX;
+        g = null;
+        if (isTap) {
+          const rect = qm.map.getCanvas().getBoundingClientRect();
+          const x = e.clientX - rect.left, y = e.clientY - rect.top;
+          const ll = qm.map.unproject([x, y]);
+          tapMap(x, y, [ll.lng, ll.lat], e.pointerType !== 'mouse');
+        }
+      }
+    };
+    box.addEventListener('pointerup', (e) => end(e, false));
+    box.addEventListener('pointercancel', (e) => end(e, true));
+  }
 
   /** 公尺距離（小範圍近似） */
   const meters = (a: [number, number], b: [number, number]) => {
@@ -783,117 +805,161 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     return Math.hypot((a[0] - b[0]) * kx, (a[1] - b[1]) * 110574);
   };
   const CROSS_OK_M = 150;
+  /** 交叉路口：點在別的真實路口 20px 內，算「點到別的路口」 */
+  const OTHER_CROSS_PX = 20;
+  const inArea = (o: Crossing) => session.districts.includes(data.districts[o.d]?.name);
+  const poolSet = new Set(poolIds);
   /** 同一對路名的所有路口（很多地方都有中正路和中山路交叉，點到哪一個都算對） */
   const samePair = (c: Crossing) => {
     const ka = data.byId.get(c.a)!.key, kb = data.byId.get(c.b)!.key;
     return crossings.filter((o) => {
-      if (!session.districts.includes(data.districts[o.d]?.name)) return false; // 範圍外的路口看不到，不算
+      if (!inArea(o)) return false; // 範圍外的路口看不到，不算
       const oa = data.byId.get(o.a)?.key, ob = data.byId.get(o.b)?.key;
       return (oa === ka && ob === kb) || (oa === kb && ob === ka);
     });
   };
 
-  const confirmPick = () => {
-    const q = session.quiz!;
-    if (q.ended || q.revealed) return;
-    if (mode === 'cross') {
-      if (!crossPick) { feedback.text(['先在地圖上點一個位置'], 'hint', 1600); return; }
-      const c = currentCross();
-      let best = Infinity, bestC = c;
-      for (const o of samePair(c)) { const d = meters(crossPick, [o.lon, o.lat]); if (d < best) { best = d; bestC = o; } }
-      const ok = best <= CROSS_OK_M;
-      const clicked = crossPick;
-      record({ id: qid(), ok, clicked: Math.round(best) });
-      showCrossAnswer(crossings.indexOf(bestC), clicked, ok, true);
-      return;
-    }
-    if (pick === null) { feedback.text(['先在地圖上點一條路'], 'hint', 1600); return; }
-    const r = current()!;
-    const clicked = pick;
-    const ok = data.byId.get(clicked)!.key === r.key;
-    record({ id: r.id, ok, clicked });
-    if (ok) {
-      qm.focus([{ id: clicked, kind: 'correct' }]);
-      qm.flash([clicked]);
+  const answerCross = (x: number, y: number, lngLat: [number, number]) => {
+    const c = currentCross();
+    let best = Infinity;
+    for (const o of samePair(c)) best = Math.min(best, meters(lngLat, [o.lon, o.lat]));
+    if (best <= CROSS_OK_M) {
+      record({ id: qid(), ok: true, clicked: Math.round(best), at: lngLat });
     } else {
-      const items: { id: number; kind: 'correct' | 'wrong' }[] = [{ id: r.id, kind: 'correct' }, { id: clicked, kind: 'wrong' }];
-      qm.focus(items);
-      // 鏡頭飛過去：同時看得到你點的路和正確的路
-      qm.fitRoads(items.map((i) => i.id), { animate: true, context: 0.12 });
+      // 地圖上畫出來的路（題庫裡的路）交會的路口，20px 內最近的一個
+      let near: Crossing | null = null, nd = OTHER_CROSS_PX;
+      for (const o of crossings) {
+        if (!inArea(o) || !poolSet.has(o.a) || !poolSet.has(o.b)) continue;
+        if (Math.abs(o.lon - lngLat[0]) > 0.02 || Math.abs(o.lat - lngLat[1]) > 0.02) continue;
+        const p = qm.project([o.lon, o.lat]);
+        const d = Math.hypot(p.x - x, p.y - y);
+        if (d <= nd) { nd = d; near = o; }
+      }
+      if (near) {
+        // 三條路交會：同一個地方（30 公尺內）的路口都算進來
+        const roads: number[] = [];
+        for (const o of crossings) {
+          if (!inArea(o) || !poolSet.has(o.a) || !poolSet.has(o.b)) continue;
+          if (meters([o.lon, o.lat], [near.lon, near.lat]) > 30) continue;
+          for (const id of [o.a, o.b]) if (!roads.some((r) => data.byId.get(r)!.key === data.byId.get(id)!.key)) roads.push(id);
+        }
+        record({ id: qid(), ok: false, clicked: Math.round(best), at: lngLat, other: { at: [near.lon, near.lat], roads } });
+      } else {
+        record({ id: qid(), ok: false, clicked: Math.round(best), at: lngLat, miss: 'none' });
+      }
     }
+    showResult(session.quiz!.results.at(-1)!, true, true);
   };
 
-  /** 交叉路口揭曉：兩條路亮起來、標出正確的路口，鏡頭帶到路口附近 */
-  const showCrossAnswer = (ci: number, clicked: [number, number] | null, ok: boolean, animate: boolean) => {
-    const c = crossings[ci];
-    if (!c) return;
-    qm.focus([{ id: c.a, kind: ok ? 'correct' : 'target' }, { id: c.b, kind: ok ? 'correct' : 'target' }]);
-    qm.setMarker('answer', [c.lon, c.lat]);
-    if (clicked) qm.setMarker('pick', clicked); else qm.setMarker('pick', null);
-    const pts: [number, number][] = [[c.lon, c.lat], ...(clicked ? [clicked] : [])];
-    const pad = 0.006;
-    const b: [number, number, number, number] = [
-      Math.min(...pts.map((p) => p[0])) - pad, Math.min(...pts.map((p) => p[1])) - pad,
-      Math.max(...pts.map((p) => p[0])) + pad, Math.max(...pts.map((p) => p[1])) + pad,
-    ];
-    qm.fitBounds(b, { animate, maxZoom: 16 });
+  /** 最靠近你點的位置的那個正確路口 */
+  const nearestAnswer = (res: QResult) => {
+    const c = crossings[res.id];
+    if (!c || !res.at) return c;
+    let best = Infinity, bc = c;
+    for (const o of samePair(c)) { const d = meters(res.at, [o.lon, o.lat]); if (d < best) { best = d; bc = o; } }
+    return bc;
+  };
+
+  /**
+   * 揭曉一題的結果（剛作答、重新整理後、從清單點回來都用這個）。
+   * fresh：剛作答，答錯時先停在你點錯的地方，再把鏡頭帶到正確答案。
+   */
+  const showResult = (res: QResult, animate: boolean, fresh: boolean) => {
+    clearMarks();
+    if (mode === 'cross') {
+      const c = nearestAnswer(res);
+      if (!c) return;
+      qm.focus([{ id: c.a, kind: res.ok ? 'correct' : 'target' }, { id: c.b, kind: res.ok ? 'correct' : 'target' }]);
+      qm.setMarker('answer', [c.lon, c.lat]);
+      if (res.at) qm.setMarker('pick', res.at);
+      if (!res.ok && res.other) {
+        qm.setMarker('wrong', res.other.at);
+        qm.setTags([{ lngLat: res.other.at, text: res.other.roads.map((id) => data.byId.get(id)?.name ?? '').join(' × ') }]);
+      }
+      const around = (pts: [number, number][]) => {
+        const pad = 0.006;
+        qm.fitBounds([
+          Math.min(...pts.map((p) => p[0])) - pad, Math.min(...pts.map((p) => p[1])) - pad,
+          Math.max(...pts.map((p) => p[0])) + pad, Math.max(...pts.map((p) => p[1])) + pad,
+        ], { animate, maxZoom: 16 });
+      };
+      if (res.ok || !fresh) around([[c.lon, c.lat], ...(res.at ? [res.at] : [])]);
+      else later(() => around([[c.lon, c.lat]]), animate);
+      return;
+    }
+    const r = data.byId.get(res.id)!;
+    if (mode === 'guess') {
+      const typed = res.ok ? [] : res.typed ?? [];
+      qm.focus([{ id: r.id, kind: res.ok ? 'correct' : 'target' }, ...typed.map((id) => ({ id, kind: 'wrong' as const }))]);
+      qm.setTags(typed.flatMap((id) => { const p = qm.roadMidpoint(id); return p ? [{ lngLat: p, text: data.byId.get(id)!.name }] : []; }));
+      if (typed.length) qm.fitRoads([r.id, ...typed], { animate, context: 0.12 });
+      else if (!fresh) qm.fitRoads([r.id], { animate, context: 0.3, maxZoom: 15.5 });
+      return;
+    }
+    // 看名找路
+    if (res.ok) {
+      qm.focus([{ id: res.clicked ?? r.id, kind: 'correct' }]);
+      if (!fresh) qm.fitRoads([r.id], { animate, context: 0.12 });
+      return;
+    }
+    const items: { id: number; kind: 'correct' | 'wrong' }[] = [{ id: r.id, kind: 'correct' }];
+    if (res.clicked != null) {
+      items.push({ id: res.clicked, kind: 'wrong' });
+      const at = res.at ?? qm.roadMidpoint(res.clicked);
+      if (at) qm.setTags([{ lngLat: at, text: data.byId.get(res.clicked)?.name ?? '' }]);
+    }
+    qm.focus(items);
+    if (fresh && res.clicked != null) later(() => qm.fitRoads([r.id], { animate, context: 0.12 }), animate);
+    else qm.fitRoads(items.map((i) => i.id), { animate, context: 0.12 });
   };
 
   const showQuestion = (restoring = false) => {
     const q = session.quiz!;
-    clearPick();
-    qm.setMarker('answer', null);
+    clearMarks();
     renderQbar();
     renderQuiz();
     if (q.ended) return;
     if (!restoring) { input.value = ''; feedback.reset(); }
-    if (mode === 'cross') {
-      if (!q.revealed) { qm.focus([]); qm.fitAll(false); }
-      else {
-        const last = q.results.at(-1)!;
-        showCrossAnswer(qid(), null, last.ok, false);
-      }
-    } else if (mode === 'guess') {
+    if (q.revealed) showResult(q.results.at(-1)!, false, false);
+    else if (mode === 'guess') {
       const r = current();
       if (!r) return;
-      qm.focus([{ id: r.id, kind: q.revealed && q.results.at(-1)?.ok ? 'correct' : 'target' }]);
+      qm.focus([{ id: r.id, kind: 'target' }]);
       // 留大片四周，看得到附近的大路當參考
       qm.fitRoads([r.id], { context: 0.3, maxZoom: 15.5 });
-    } else {
-      const r = current();
-      if (!r) return;
-      if (!q.revealed) { qm.focus([]); qm.fitAll(false); }
-      else {
-        const last = q.results.at(-1)!;
-        const items: { id: number; kind: 'correct' | 'wrong' }[] = [{ id: last.ok && last.clicked != null ? last.clicked : r.id, kind: 'correct' }];
-        if (!last.ok && last.clicked != null) items.push({ id: last.clicked, kind: 'wrong' });
-        qm.focus(items);
-        qm.fitRoads(items.map((i) => i.id), { context: 0.12 });
-      }
-    }
+    } else { qm.focus([]); qm.fitAll(false); }
     if (restoring && q.revealed) revealFeedback(q.results.at(-1)!);
-    else if (pointing && !q.revealed) feedback.text([mode === 'cross' ? '在地圖上點出路口，再按「確定」' : '在地圖上點一條路，再按「確定」'], 'hint');
+    else if (pointing && !q.revealed) feedback.text([mode === 'cross' ? '在地圖上點出路口' : '在地圖上點出這條路'], 'hint');
     refocus();
   };
 
+  const red = (t: string, big = false) => h('div', { class: `fb-red${big ? ' fb-big' : ''}` }, t);
   const revealFeedback = (res: QResult) => {
     if (mode === 'cross') {
       const name = crossName(crossings[res.id]);
       if (res.ok) feedback.text([h('b', {}, '答對。'), `${name}，差 ${res.clicked ?? 0} 公尺`], 'info');
       else if (res.skipped) feedback.text(['跳過。', h('b', {}, name), ' 在綠點這裡'], 'bad');
-      else feedback.text([`差 ${fmtInt(res.clicked ?? 0)} 公尺。`, h('b', {}, name), ' 在綠點這裡'], 'bad');
+      else if (res.other) {
+        const there = res.other.roads.map((id) => data.byId.get(id)?.name ?? '').join(' × ');
+        feedback.text([h('div', {}, '你點的是 ', h('b', { class: 'fb-red' }, there), '。'), h('div', {}, h('b', {}, name), ' 在綠點這裡')], 'bad');
+      } else feedback.text([red('在點三小', true), h('div', {}, h('b', {}, name), ' 在綠點這裡')], 'bad');
       return;
     }
     const r = data.byId.get(res.id)!;
     if (res.ok) { feedback.sign(r.name, r.en, res.hints ? `看了 ${res.hints} 層提示，得 ${fmtScore(points(res))} 分` : undefined); return; }
     if (mode === 'guess') {
-      feedback.text([res.skipped ? '跳過。' : '不對。', '答案是 ', h('b', {}, r.name)], 'bad');
+      if (res.skipped) feedback.text(['跳過。答案是 ', h('b', {}, r.name)], 'bad');
+      else if (res.miss === 'none') feedback.text([red('供三小', true), h('div', {}, '答案是 ', h('b', {}, r.name))], 'bad');
+      else if (res.miss === 'outside') feedback.text([red('這條路不在你選的範圍'), h('div', {}, '答案是 ', h('b', {}, r.name))], 'bad');
+      else if (res.typed?.length) {
+        feedback.text([h('div', {}, '不對。紅色的是 ', h('b', { class: 'fb-red' }, data.byId.get(res.typed[0])?.name ?? res.given ?? ''), '。'),
+          h('div', {}, '答案是 ', h('b', {}, r.name))], 'bad');
+      } else feedback.text(['不對。答案是 ', h('b', {}, r.name)], 'bad');
     } else if (res.skipped) {
       feedback.text(['跳過。', h('b', {}, r.name), ' 在這裡'], 'bad');
-    } else if (res.clicked == null) {
-      feedback.text(['你點的地方沒有題目裡的路。', h('b', {}, r.name), ' 在這裡'], 'bad');
     } else {
-      feedback.text(['你點到的是 ', h('b', {}, data.byId.get(res.clicked)?.name ?? ''), '。正確的路在這裡'], 'bad');
+      feedback.text([h('div', {}, '你點到的是 ', h('b', { class: 'fb-red' }, data.byId.get(res.clicked ?? -1)?.name ?? ''), '。'),
+        h('div', {}, h('b', {}, r.name), ' 在綠色這裡')], 'bad');
     }
   };
 
@@ -918,8 +984,17 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (!key) return;
     // 打路名就好，有沒有打段號都算
     const ok = key === r.key;
-    record({ id: r.id, ok, given: raw.trim() });
+    const res: QResult = { id: r.id, ok, given: raw.trim() };
+    if (!ok) {
+      // 答錯分三種：範圍內看得到（紅色標出來）、有這條路但不在範圍、雙北根本沒有這條路
+      const same = data.roads.filter((x) => x.key === key);
+      const visible = same.filter((x) => data.roadFeatures.has(x.id)).map((x) => x.id);
+      if (visible.length) res.typed = visible;
+      else res.miss = same.length ? 'outside' : 'none';
+    }
+    record(res);
     if (ok) { qm.focus([{ id: r.id, kind: 'correct' }]); qm.flash([r.id]); }
+    else showResult(res, true, true);
   };
 
   const skip = () => {
@@ -928,9 +1003,8 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (q.ended) return;
     if (q.revealed) { next(); return; }
     if (mode === 'cross') {
-      const c = currentCross();
       record({ id: qid(), ok: false, skipped: true, clicked: 0 });
-      showCrossAnswer(crossings.indexOf(c), null, false, true);
+      showResult(session.quiz!.results.at(-1)!, true, false);
       return;
     }
     const r = current()!;
@@ -962,8 +1036,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (q.ended) return;
     q.ended = true;
     q.revealed = false;
-    clearPick();
-    qm.setMarker('answer', null);
+    clearMarks();
     const ok = q.results.filter((r) => r.ok).length;
     store.pushHistory({
       mode, districts: session.districts.length,
@@ -986,10 +1059,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (!isWide()) openSide(true);
   };
 
-  if (pointing) {
-    qm.map.on('click', (e) => tapMap(e.point.x, e.point.y, [e.lngLat.lng, e.lngLat.lat]));
-    qm.map.getCanvas().style.cursor = 'crosshair';
-  }
+  if (pointing) qm.map.getCanvas().style.cursor = 'crosshair';
 
   // ---- 分享成績 ---------------------------------------------------------------
   const share = () => {
@@ -1017,7 +1087,6 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
 
   // ---- 共用 ----------------------------------------------------------------
   function submit() {
-    if (pointing) { confirmPick(); return; }
     if (mode === 'free') submitFree();
     else if (mode === 'guess') submitGuess();
     refocus();

@@ -21,6 +21,14 @@ export interface QResult {
   clicked?: number | null;
   /** 看路猜名：用了幾層提示 */
   hints?: number;
+  /** 看路猜名答錯：你打的路在範圍內看得到的那幾條（紅色標出來） */
+  typed?: number[];
+  /** 答錯的種類：看路猜名 outside（有這條路但不在範圍）、none（雙北沒有這條路）；交叉路口 none（附近沒有路口） */
+  miss?: 'outside' | 'none';
+  /** 看名找路、交叉路口：你點的位置 */
+  at?: [number, number];
+  /** 交叉路口答錯：你點到的別的路口（位置、交會的路） */
+  other?: { at: [number, number]; roads: number[] };
 }
 
 export interface FreeState {

@@ -15,6 +15,8 @@ export interface RoadEntry {
   imp: number;
   /** 難度：1 簡單、2 普通、3 困難（簡單 ⊂ 普通 ⊂ 困難） */
   t: Tier;
+  /** 市區快速道路、高架道路 */
+  x?: 1;
   /** 最近的捷運站（stations 的索引；1.5 公里內才有） */
   st?: number;
   /** 比對用 key（臺→台） */

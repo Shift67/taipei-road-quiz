@@ -12,6 +12,8 @@
   --line-2: #e5e7e4;
   --hover: #e9ebe8;
   --sign: #0a6a3f;
+  /* 答錯（你打的、你點到的路）用紅色 */
+  --wrong: #d0021b;
   /* 內文用系統字（不載入網路字型）；標題和路牌才用 Noto Sans TC 粗體 */
   --font-ui: -apple-system, BlinkMacSystemFont, 'PingFang TC', 'Microsoft JhengHei', 'Noto Sans CJK TC', 'Heiti TC', sans-serif;
   --font-head: 'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei', sans-serif;
@@ -428,6 +430,14 @@ summary.side-label { cursor: pointer; min-height: 44px; }
 .xmark { width: 22px; height: 22px; border-radius: 50%; pointer-events: none; }
 .xmark-pick { border: 3px solid var(--ink); background: rgba(255, 255, 255, .6); }
 .xmark-answer { width: 18px; height: 18px; border: 3px solid #fff; background: var(--sign); outline: 1px solid var(--ink); }
+.xmark-wrong { width: 16px; height: 16px; border: 3px solid #fff; background: var(--wrong); outline: 1px solid var(--wrong); }
+/* 答錯：地圖上的紅字路名 */
+.map-tag {
+  pointer-events: none; padding: 2px 6px; border-radius: 4px; background: #fff; border: 1px solid var(--wrong);
+  color: var(--wrong); font-weight: 700; font-size: 14px; white-space: nowrap;
+}
+.fb-red { color: var(--wrong); }
+.fb-big { font-family: var(--font-head); font-weight: 900; font-size: 34px; line-height: 1.1; letter-spacing: 0.04em; }
 /* 分享成績 */
 .share-dlg { max-width: min(420px, calc(100vw - 24px)); width: 100%; border: 1px solid var(--ink); border-radius: var(--radius); padding: 0 16px 16px; background: var(--surface); color: var(--ink); }
 .share-dlg::backdrop { background: rgba(31, 36, 34, .35); }
