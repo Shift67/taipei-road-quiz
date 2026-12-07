@@ -474,11 +474,18 @@ interface Overrides {
   famous?: string[];
 }
 
+/** 市區快速道路、高架道路（洲美快速道路、建國高架道路、市民大道高架道路…） */
+function isXway(name: string): boolean {
+  return /(快速道路|高架道路)$/.test(splitSegment(name).base);
+}
+
 function excludeReason(name: string, hw: string): string | null {
   if (/[巷弄衖衕]/.test(name)) return '名稱含巷／弄';
   if (hw === 'motorway' || /高速公路|國道(?!路)/.test(name)) return '國道';
   if (/_link$/.test(hw) || /匝道|交流道/.test(name)) return '匝道';
-  if (/快速道路|快速公路|高架/.test(name)) return '快速道路／高架';
+  // v1.4：市區快速道路、高架道路收錄（難度普通）；省道的快速公路（東西向、西濱）仍不收
+  if (/快速公路/.test(name)) return '快速公路（省道）';
+  if (/快速道路|高架/.test(name) && !isXway(name)) return '快速道路／高架（名稱不是「…快速道路」「…高架道路」）';
   if (/引道/.test(name)) return '引道';
   if (/橋$/.test(name)) return '橋梁本體（以「橋」結尾）';
   if (/隧道|地下道/.test(name)) return '隧道／地下道';
@@ -685,7 +692,7 @@ async function main() {
     // 官方路名資料沒有就不收（弘道路、大道路這種正式路名官方有，不受影響）
     if (!reason && !includeNames.has(key)) {
       const bk = nameKey(splitSegment(name).base);
-      if (/道路$/.test(bk) && !officialAll.has(bk)) reason = '道路泛稱（產業道路、聯外道路、無名道路等，官方路名資料沒有）';
+      if (/道路$/.test(bk) && !officialAll.has(bk) && !isXway(name)) reason = '道路泛稱（產業道路、聯外道路、無名道路等，官方路名資料沒有）';
     }
     if (reason) { addExcluded(reason, name); continue; }
     kept.push({
@@ -790,7 +797,8 @@ async function main() {
     // （例如隧道、高架排除後被切成好幾塊的公路）
     const pu = new UnionFind(protos.length);
     for (let i = 0; i < protos.length; i++) for (let j = i + 1; j < protos.length; j++) {
-      if (protos[i].ds.some((d) => protos[j].ds.includes(d))) pu.union(i, j);
+      // 快速道路、高架道路在同一個縣市只有一條（中間被隧道、橋切開也是同一條）
+      if (protos[i].ds.some((d) => protos[j].ds.includes(d)) || isXway(protos[i].cws[0].name)) pu.union(i, j);
     }
     const merged = new Map<number, typeof protos>();
     protos.forEach((p, i) => {
@@ -941,6 +949,8 @@ async function main() {
     const mrtScore = st.dist <= 300 ? 1 : 0;
     r.imp = Math.round(0.45 * hwTop + 100 * (0.2 * lenScore + 0.15 * crossScore + 0.12 * busScore + 0.08 * mrtScore));
     if (r.famous) r.imp = Math.max(r.imp, 90);
+    // 市區快速道路、高架道路：固定放在普通
+    if (isXway(r.name)) r.imp = Math.max(NORMAL_MIN_IMP, Math.min(EASY_MIN_IMP - 1, r.imp));
   }
   // 難度：1 簡單、2 普通、3 困難
   //   簡單：trunk／primary／secondary、各區重要度前 20%、知名街道
@@ -958,7 +968,8 @@ async function main() {
     const hws = new Set(r.ways.map((w) => w.hw));
     const major = ['trunk', 'primary', 'secondary'].some((h) => hws.has(h));
     const top = r.districts.some((d) => r.imp >= (topCut.get(d) ?? 101) || r.imp >= (fillCut.get(d) ?? 101));
-    if (r.famous || (major && r.imp >= EASY_MIN_IMP) || top) r.tier = 1;
+    if (isXway(r.name)) r.tier = 2;
+    else if (r.famous || (major && r.imp >= EASY_MIN_IMP) || top) r.tier = 1;
     else if (hws.has('tertiary') || (r.len >= 400 && (hws.has('residential') || hws.has('unclassified'))) || r.imp >= NORMAL_MIN_IMP) r.tier = 2;
     else r.tier = 3;
   }
@@ -1096,7 +1107,7 @@ async function main() {
       id: i + 1, name: r.name, districts: r.districts,
       ...(r.segs.length ? { segs: r.segs } : {}),
       ...(r.en ? { en: r.en } : {}), cls: r.cls, len: Math.round(r.len),
-      imp: r.imp, t: r.tier,
+      imp: r.imp, t: r.tier, ...(isXway(r.name) ? { x: 1 } : {}),
       ...(stationOf.get(r)!.idx >= 0 && stationOf.get(r)!.dist <= 1500 ? { st: stationOf.get(r)!.idx } : {}),
     })),
     stations: stations.map((st) => [st.name, Math.round(st.lon * 1e5) / 1e5, Math.round(st.lat * 1e5) / 1e5]),
@@ -1161,6 +1172,9 @@ async function main() {
   const dupNames = new Map<string, number>();
   for (const r of roads) dupNames.set(r.key, (dupNames.get(r.key) ?? 0) + 1);
   log('');
+  const xs = roads.filter((r) => isXway(r.name));
+  log(`市區快速道路／高架道路（v1.4 新收錄，難度普通）：${xs.length} 條`);
+  for (const r of xs) log(`  ${r.name}（${r.districts.join('、')}）`);
   log(`總題數（去重）：${roads.length}（簡單 ${roads.filter((r) => r.tier <= 1).length}、普通 ${roads.filter((r) => r.tier <= 2).length}、困難 ${roads.length}）`);
   log(`  交叉路口：${crossings.length} 個`);
   log('');
