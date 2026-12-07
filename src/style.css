@@ -228,8 +228,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
 
 .map-wrap { position: relative; flex: 1; min-height: 0; background: #e2e4e1; }
 .map-wrap .map, .map-wrap .map.maplibregl-map { position: absolute; inset: 0; }
+.map-btns { position: absolute; top: 10px; right: 10px; z-index: 2; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
 .map-btn {
-  position: absolute; top: 10px; right: 10px; z-index: 2;
   min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--surface); cursor: pointer; font-size: 14px;
 }
@@ -436,3 +436,9 @@ summary.side-label { cursor: pointer; min-height: 44px; }
 .share-img { display: block; width: 100%; height: auto; border: 1px solid var(--line); max-height: 60vh; object-fit: contain; }
 .share-actions { display: flex; gap: 8px; margin-top: 12px; }
 .share-actions .btn { flex: 1; text-decoration: none; }
+
+/* v1.4 捷運路網圖開關 */
+.mrt-toggle { align-items: flex-start; padding-top: 6px; }
+.mrt-toggle input { margin-top: 2px; flex: none; }
+.opt-note-inline { display: block; font-size: 12px; color: var(--ink-2); line-height: 1.4; margin-top: 2px; }
+.map-btn[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: #fff; }

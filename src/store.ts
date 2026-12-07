@@ -97,6 +97,8 @@ function write(k: string, v: unknown) {
 
 export interface Prefs {
   mode?: Mode; districts?: string[]; timeLimitMin?: number; count?: number | 'all'; tier?: Tier;
+  /** 顯示捷運路網圖（預設關） */
+  mrt?: boolean;
   /** 自由輸入答對後自動飛過去（預設開） */
   autoFly?: boolean;
 }

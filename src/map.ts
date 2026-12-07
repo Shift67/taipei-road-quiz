@@ -210,6 +210,54 @@ export class QuizMap {
     }
   }
 
+  // ---- 捷運路網圖（輔助用，不影響成績） -------------------------------------------
+  private mrtLoaded: Promise<void> | null = null;
+  async showMrt(on: boolean) {
+    await this.ready;
+    const m = this.map;
+    if (on && !this.mrtLoaded) {
+      this.mrtLoaded = (async () => {
+        const res = await fetch(`${import.meta.env.BASE_URL}data/mrt.json`);
+        if (!res.ok) throw new Error('mrt.json');
+        const lines: { n: string; c: string; g: number[][][] }[] = await res.json();
+        const base = new URL(import.meta.env.BASE_URL, location.href).href;
+        m.setGlyphs(base + 'fonts/{fontstack}/{range}.pbf');
+        m.addSource('mrt-lines', { type: 'geojson', data: {
+          type: 'FeatureCollection',
+          features: lines.map((l) => ({ type: 'Feature', properties: { c: l.c, n: l.n }, geometry: { type: 'MultiLineString', coordinates: l.g } })),
+        } });
+        m.addSource('mrt-st', { type: 'geojson', data: {
+          type: 'FeatureCollection',
+          features: this.data.stations.map((st) => ({ type: 'Feature', properties: { n: st.name.replace(/站$/, '') }, geometry: { type: 'Point', coordinates: [st.lon, st.lat] } })),
+        } });
+        // 線畫在題目道路下面，答對、答錯的線不會被蓋住；站點和站名在上面
+        m.addLayer({
+          id: 'mrt-line', type: 'line', source: 'mrt-lines', layout: { 'line-cap': 'round', 'line-join': 'round' },
+          paint: { 'line-color': ['get', 'c'], 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 2, 15, 4], 'line-opacity': 0.8 },
+        }, 'roads-base');
+        m.addLayer({
+          id: 'mrt-st', type: 'circle', source: 'mrt-st',
+          paint: {
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, 2.5, 15, 5],
+            'circle-color': '#ffffff', 'circle-stroke-color': COLORS.ink, 'circle-stroke-width': 1.4,
+          },
+        }, 'flash');
+        m.addLayer({
+          id: 'mrt-st-label', type: 'symbol', source: 'mrt-st', minzoom: 11.5,
+          layout: {
+            'text-field': ['get', 'n'], 'text-font': ['sans'], 'text-size': 11,
+            'text-offset': [0, 0.9], 'text-anchor': 'top', 'text-padding': 4,
+          },
+          paint: { 'text-color': '#4a504d', 'text-halo-color': '#ffffff', 'text-halo-width': 1.4 },
+        }, 'flash');
+      })().catch((e) => { this.mrtLoaded = null; throw e; });
+    }
+    if (this.mrtLoaded) {
+      try { await this.mrtLoaded; } catch { return; }
+      for (const id of ['mrt-line', 'mrt-st', 'mrt-st-label']) m.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+    }
+  }
+
   private popup: Popup | null = null;
   /** 交卷後點路跳出的小卡 */
   showCard(lngLat: [number, number], el: HTMLElement) {

@@ -20,8 +20,8 @@ interface Handlers {
   onResume: (s: Session) => void;
 }
 
-/** 首頁的模式順序：看名找路最推薦 */
-const MODES: Mode[] = ['locate', 'guess', 'cross', 'free'];
+/** 首頁的模式順序：自由輸入最推薦 */
+const MODES: Mode[] = ['free', 'guess', 'locate', 'cross'];
 const MODE_DESC: Record<Mode, string> = {
   locate: '給你路名，在地圖上點出來。',
   guess: '地圖亮起一條路，打出名字。',
@@ -38,16 +38,17 @@ export function districtSummary(names: string[], total: number): string {
 export function showStart(root: HTMLElement, data: GameData, handlers: Handlers) {
   const prefs = store.prefs();
   const validModes = new Set<Mode>(MODES);
-  let mode: Mode = prefs.mode && validModes.has(prefs.mode) ? prefs.mode : 'locate';
+  let mode: Mode = prefs.mode && validModes.has(prefs.mode) ? prefs.mode : 'free';
   const selected = new Set<string>((prefs.districts ?? []).filter((d) => data.districts.some((x) => x.name === d)));
   if (!prefs.districts) data.districts.filter((d) => d.city === '台北市').forEach((d) => selected.add(d.name));
   let timeLimitMin = prefs.timeLimitMin ?? 0;
   let count: number | 'all' = prefs.count ?? 20;
   let tier: Tier = prefs.tier ?? 1;
   let crossings: Crossing[] | null = null;
+  let mrt = prefs.mrt ?? false;
 
   const save = () => store.savePrefs({
-    mode, tier, count, timeLimitMin, districts: data.districts.map((d) => d.name).filter((n) => selected.has(n)),
+    mode, tier, count, timeLimitMin, mrt, districts: data.districts.map((d) => d.name).filter((n) => selected.has(n)),
   });
 
   clear(root);
@@ -123,7 +124,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
           if ((k === 'Enter' || k === ' ') && e.target === e.currentTarget) { e.preventDefault(); pickMode(m); }
         },
       },
-      h('span', { class: 'mode-tile-name' }, MODE_LABEL[m], m === 'locate' ? h('span', { class: 'mode-tag' }, '推薦') : null),
+      h('span', { class: 'mode-tile-name' }, MODE_LABEL[m], m === 'free' ? h('span', { class: 'mode-tag' }, '推薦') : null),
       h('span', { class: 'mode-tile-desc' }, MODE_DESC[m]),
       // 計時只在自由輸入
       m === 'free' && on ? timerSeg : null));
@@ -186,6 +187,11 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
     }
   };
   const countRow = h('div', { class: 'opt' }, h('div', { class: 'opt-label' }, '題數'), countSeg);
+  // 捷運路網圖：輔助用，不扣分、不影響成績；遊戲中右上角也能切換
+  const mrtInput = h('input', { type: 'checkbox', checked: mrt }) as HTMLInputElement;
+  mrtInput.addEventListener('change', () => { mrt = mrtInput.checked; save(); });
+  const mrtRow = h('label', { class: 'toggle mrt-toggle' }, mrtInput,
+    h('span', {}, '顯示捷運路網圖', h('span', { class: 'opt-note-inline' }, '捷運線、車站和站名。只是輔助，不影響成績；遊戲中右上角也能切換')));
 
   // ---- 開始 -----------------------------------------------------------------
   const total = h('div', { class: 'start-total' });
@@ -305,6 +311,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
         h('div', { class: 'opt' }, h('div', { class: 'opt-label' }, '難度'), tierSeg),
         tierNote,
         countRow,
+        mrtRow,
       ),
       h('div', { class: 'start-bar' }, total, startBtn),
       footer(),

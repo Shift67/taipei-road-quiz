@@ -138,6 +138,17 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   clear(root);
   const mapEl = h('div', { class: 'map' });
   const fitBtn = h('button', { class: 'map-btn', title: '回到全區', onclick: () => qm.fitAll(true) }, '回到全區');
+  // 捷運路網圖：輔助用，隨時可以切換，不影響成績
+  let mrtOn = store.prefs().mrt ?? false;
+  const mrtBtn = h('button', {
+    class: 'map-btn', type: 'button', 'aria-pressed': String(mrtOn), title: '顯示或隱藏捷運路網圖',
+    onclick: () => {
+      mrtOn = !mrtOn;
+      mrtBtn.setAttribute('aria-pressed', String(mrtOn));
+      store.savePrefs({ mrt: mrtOn });
+      void qm.showMrt(mrtOn);
+    },
+  }, '捷運');
   const tbProgress = h('div', { class: 'tb-progress mono' });
   const tbTimer = h('div', { class: 'tb-timer mono' });
   const menuBtn = h('button', { class: 'btn tb-menu', onclick: () => openSide(true) }, mode === 'free' ? '進度' : '清單');
@@ -168,7 +179,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   if (quizLike) form.append(skipBtn);
   if (pointing) form.append(confirmBtn);
   if (quizLike) form.append(nextBtn);
-  [submitBtn, skipBtn, nextBtn, fitBtn, menuBtn, tbSubmit, confirmBtn].forEach(keepFocus);
+  [submitBtn, skipBtn, nextBtn, fitBtn, mrtBtn, menuBtn, tbSubmit, confirmBtn].forEach(keepFocus);
   const endRow = h('div', { class: 'input-row end-row', hidden: true },
     h('button', { class: 'btn btn-primary', type: 'button', onclick: () => share() }, '分享成績'),
     session.daily ? null : h('button', { class: 'btn', type: 'button', onclick: restart }, '再玩一次'),
@@ -189,7 +200,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     sideBody,
   );
   const game = h('div', { class: `game mode-${mode}` },
-    h('div', { class: 'game-main' }, topbar, qbar, h('div', { class: 'map-wrap' }, mapEl, fitBtn), dock),
+    h('div', { class: 'game-main' }, topbar, qbar, h('div', { class: 'map-wrap' }, mapEl, h('div', { class: 'map-btns' }, fitBtn, mrtBtn)), dock),
     side,
   );
   root.append(game);
@@ -204,6 +215,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   if (import.meta.env.DEV) (window as any).__qm = qm; // 測試用
   qm.setPool(session.districts, poolIds).then(() => {
     restoreMap();
+    if (mrtOn) void qm.showMrt(true);
   });
   // 飛到一條路：下面扣掉鍵盤、輸入列、路名牌擋住的高度，路才會落在看得到的地方
   const visiblePad = () => {

@@ -12,7 +12,7 @@
  *   public/data/roads-index.json  題庫索引：id、正式名稱、所屬區、基底路名、段號
  *   data/stats.txt                 統計（每區題數、總題數、排除數）
  */
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -615,6 +615,8 @@ async function main() {
   const mrtRaw = await cached('overpass/mrt.json', () => overpass(
     `[out:json][timeout:300][bbox:${box}];(node["railway"="station"]["station"~"^(subway|light_rail|monorail)$"];` +
     `node["railway"="station"]["subway"="yes"];node["public_transport"="station"]["subway"="yes"];);out body;`, '捷運站'), REFRESH);
+  const mrtLinesRaw = await cached('overpass/mrt-lines.json', () => overpass(
+    `[out:json][timeout:180][bbox:${box}];relation["route"~"^(subway|light_rail|monorail)$"];out body;way(r);out geom qt;`, '捷運路線'), REFRESH);
   // 同一站常有好幾個點（不同路線），用站名合併取平均位置
   const stAcc = new Map<string, { x: number; y: number; n: number }>();
   for (const e of mrtRaw.elements) {
@@ -1027,8 +1029,11 @@ async function main() {
   let straightWarnings = 0;
 
   // 按區切檔：區界一個檔（首頁縮圖要用，開站就載）；道路、底層路網每區一個檔，只載選中的區
-  await rm(path.join(OUT, 'roads'), { recursive: true, force: true });
-  await rm(path.join(OUT, 'base'), { recursive: true, force: true });
+  // 只清掉裡面的檔案、不刪資料夾（開發伺服器開著時，資料夾整個重建會讀不到新檔）
+  for (const dir of ['roads', 'base']) {
+    if (!existsSync(path.join(OUT, dir))) continue;
+    for (const f of await readdir(path.join(OUT, dir))) await rm(path.join(OUT, dir, f), { force: true });
+  }
   for (const old of ['map.topo.json', 'base.topo.json']) await rm(path.join(OUT, old), { force: true });
   await mkdir(path.join(OUT, 'roads'), { recursive: true });
   await mkdir(path.join(OUT, 'base'), { recursive: true });
@@ -1117,6 +1122,35 @@ async function main() {
     await writeFile(path.join(OUT, 'base', `${d.code}.topo.json`), json);
   }
   console.log(`   道路 ${districts.length} 檔 ${(roadBytes / 1e6).toFixed(1)} MB，底層路網 ${(baseBytes / 1e6).toFixed(1)} MB`);
+
+  // 捷運路網圖（開關打開才載）：每條線一個顏色；同一條線的兩個方向、支線合在一起
+  {
+    const wayGeom = new Map<number, Coord[]>();
+    for (const e of mrtLinesRaw.elements) if (e.type === 'way' && e.geometry) wayGeom.set(e.id, e.geometry.map((g: any) => [g.lon, g.lat] as Coord));
+    // 依路線代號分組（兩個方向、支線、直達車普通車都算同一條線），顏色用各線代表色
+    const LINE: Record<string, [string, string]> = {
+      BL: ['板南線', '#0070bd'], BR: ['文湖線', '#c48c31'], R: ['淡水信義線', '#e3002c'], G: ['松山新店線', '#008659'],
+      O: ['中和新蘆線', '#f8b61c'], Y: ['環狀線', '#ffdb00'], A: ['機場捷運', '#8246af'], K: ['安坑輕軌', '#c3b091'],
+      V: ['淡海輕軌', '#e96b7b'], LB: ['三鶯線', '#6db7d0'], XB: ['新北投支線', '#fd92a3'],
+    };
+    const byLine = new Map<string, { name: string; colour: string; ways: Set<number> }>();
+    for (const e of mrtLinesRaw.elements) {
+      if (e.type !== 'relation') continue;
+      const ref = /新北投/.test(`${e.tags?.name ?? ''}${e.tags?.ref ?? ''}`) ? 'XB' : String(e.tags?.ref ?? '');
+      const def = LINE[ref] ?? [String(e.tags?.name ?? ref), String(e.tags?.colour ?? '#888888')];
+      const cur = byLine.get(ref) ?? { name: def[0], colour: def[1], ways: new Set<number>() };
+      for (const m of e.members ?? []) if (m.type === 'way' && !/platform|stop/.test(m.role ?? '')) cur.ways.add(m.ref);
+      byLine.set(ref, cur);
+    }
+    const r5 = (v: number) => Math.round(v * 1e5) / 1e5;
+    const mrtOut = [...byLine.values()].map((l) => ({
+      n: l.name, c: l.colour,
+      g: mergeLines([...l.ways].map((id) => wayGeom.get(id)).filter((g): g is Coord[] => !!g && g.length > 1))
+        .map((line) => line.map(([x, y]) => [r5(x), r5(y)])),
+    })).filter((l) => l.g.length);
+    await writeFile(path.join(OUT, 'mrt.json'), JSON.stringify(mrtOut));
+    console.log(`   捷運路網圖：${mrtOut.length} 條線（${mrtOut.map((l) => l.n).join('、')}）`);
+  }
 
   const aliases: Record<string, string> = {};
   for (const [canon, alts] of Object.entries(overrides.aliases)) for (const a of alts) aliases[nameKey(a)] = displayName(canon);
