@@ -2,7 +2,7 @@ import '@fontsource/noto-sans-tc/700.css';
 import '@fontsource/noto-sans-tc/900.css';
 import '@fontsource/jetbrains-mono/500.css';
 import './style.css';
-import { loadCrossings, loadData, type GameData } from './data';
+import { loadCrossings, loadData, loadRoads, type GameData } from './data';
 import { newSession, startGame } from './game';
 import { showStart, type StartConfig } from './start';
 import type { Session } from './store';
@@ -20,7 +20,7 @@ function goStart(data: GameData) {
   document.body.classList.remove('in-game');
   showStart(app, data, {
     onStart: (cfg) => { void startNew(data, cfg); },
-    onResume: (s) => { void play(data, s); },
+    onResume: (s) => { void play(data, s).catch(loadFailed); },
   });
 }
 
@@ -28,14 +28,21 @@ async function startNew(data: GameData, cfg: StartConfig) {
   try {
     await play(data, await newSession(data, cfg));
   } catch (err) {
-    console.error(err);
-    alert('題目資料載入失敗，請檢查網路後再試一次。');
+    loadFailed(err);
   }
 }
 
+function loadFailed(err: unknown) {
+  console.error(err);
+  alert('題目資料載入失敗，請檢查網路後再試一次。');
+}
+
 async function play(data: GameData, session: Session) {
-  // 交叉路口要先載路口資料
-  const crossings = session.mode === 'cross' ? await loadCrossings() : [];
+  // 只載選中的區的道路；交叉路口另外要路口資料
+  const [crossings] = await Promise.all([
+    session.mode === 'cross' ? loadCrossings() : Promise.resolve([]),
+    loadRoads(data, session.districts),
+  ]);
   teardown?.();
   document.body.classList.add('in-game');
   window.scrollTo(0, 0);
@@ -63,3 +70,8 @@ async function boot() {
 }
 
 boot();
+
+// 離線玩：只在正式版註冊（開發時不要快取）
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => { navigator.serviceWorker.register('./sw.js').catch(() => { /* 不支援就算了 */ }); });
+}

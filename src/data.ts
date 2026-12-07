@@ -41,6 +41,7 @@ export interface GameData {
   districts: DistrictEntry[];
   roads: RoadEntry[];
   byId: Map<number, RoadEntry>;
+  /** 已載入的區的道路幾何（loadRoads 之後才有） */
   roadFeatures: Map<number, Feature<MultiLineString>>;
   districtFeatures: Map<string, Feature<Polygon | MultiPolygon>>;
   stations: Station[];
@@ -78,9 +79,10 @@ async function fetchJSON(url: string): Promise<any> {
 
 export async function loadData(): Promise<GameData> {
   const base = import.meta.env.BASE_URL;
+  // 開站只載索引和區界（首頁縮圖要用）；道路幾何等開局時只載選中的區
   const [index, topo] = await Promise.all([
     fetchJSON(`${base}data/roads-index.json`),
-    fetchJSON(`${base}data/map.topo.json`),
+    fetchJSON(`${base}data/districts.topo.json`),
   ]);
   const roads: RoadEntry[] = index.roads.map((r: any) => ({
     ...r,
@@ -88,9 +90,7 @@ export async function loadData(): Promise<GameData> {
     key: nameKey(r.name),
   }));
   const byId = new Map(roads.map((r) => [r.id, r]));
-  const roadFC = topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>;
   const roadFeatures = new Map<number, Feature<MultiLineString>>();
-  for (const f of roadFC.features) roadFeatures.set(Number(f.id), f);
   const distFC = topoFeature(topo, topo.objects.districts) as unknown as FeatureCollection<Polygon | MultiPolygon>;
   const districtFeatures = new Map<string, Feature<Polygon | MultiPolygon>>();
   for (const f of distFC.features) districtFeatures.set((f.properties as any).n, f);
@@ -108,6 +108,35 @@ export async function loadData(): Promise<GameData> {
     aliases,
     allKeys: new Set(roads.map((r) => r.key)),
   };
+}
+
+const roadFiles = new Map<string, Promise<void>>();
+/** 載入這些區的道路幾何（每區一個檔，載過就不再載） */
+export async function loadRoads(data: GameData, districtNames: string[]): Promise<void> {
+  const base = import.meta.env.BASE_URL;
+  await Promise.all(data.districts.filter((d) => districtNames.includes(d.name)).map((d) => {
+    let p = roadFiles.get(d.code);
+    if (!p) {
+      p = fetchJSON(`${base}data/roads/${d.code}.topo.json`).then((topo) => {
+        const fc = topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>;
+        for (const f of fc.features) if (!data.roadFeatures.has(Number(f.id))) data.roadFeatures.set(Number(f.id), f);
+      }).catch((e) => { roadFiles.delete(d.code); throw e; });
+      roadFiles.set(d.code, p);
+    }
+    return p;
+  }));
+}
+
+/** 這些區的底層路網（只是背景，載不到的區就略過） */
+export async function loadBaseNet(data: GameData, districtNames: string[]): Promise<FeatureCollection<MultiLineString>> {
+  const base = import.meta.env.BASE_URL;
+  const parts = await Promise.all(data.districts.filter((d) => districtNames.includes(d.name)).map(async (d) => {
+    try {
+      const topo = await fetchJSON(`${base}data/base/${d.code}.topo.json`);
+      return (topoFeature(topo, topo.objects.net) as unknown as FeatureCollection<MultiLineString>).features;
+    } catch { return []; }
+  }));
+  return { type: 'FeatureCollection', features: parts.flat() };
 }
 
 const boundsCache = new Map<number, Bounds>();

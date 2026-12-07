@@ -425,7 +425,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const title = st.ended === 'done' ? '全部答完了' : st.ended === 'timeup' ? '時間到' : '已交卷';
     const sec = h('section', { class: 'side-sec result-sec' },
       h('div', { class: 'result-title' }, title),
-      h('div', { class: 'result-line' }, '沒答到 ', h('span', { class: 'mono' }, fmtInt(missed.length)), ' 條，地圖上橘紅色的線就是，路名直接寫在線上。點下面的區展開，點路名飛過去。'),
+      h('div', { class: 'result-line' }, '沒答到 ', h('span', { class: 'mono' }, fmtInt(missed.length)), ' 條，地圖上橘紅色虛線就是，路名直接寫在線上。點下面的區展開，點路名飛過去。'),
     );
     // 依區分組，每組可展開
     for (const d of session.districts) {

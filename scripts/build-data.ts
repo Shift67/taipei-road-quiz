@@ -5,11 +5,14 @@
  *   npm run build-data -- --refresh  # 重新從 Overpass 下載道路資料
  *
  * 輸出：
- *   public/data/map.topo.json   道路（每個「路名＋段」的一個連通段落是一個 feature）＋ 41 區區界
+ *   public/data/districts.topo.json  41 區區界（開站就載）
+ *   public/data/roads/<區碼>.topo.json 該區的題目道路（id 對應索引；跨區的路每區各一份）
+ *   public/data/base/<區碼>.topo.json 該區的底層路網（只是背景）
+ *   public/data/crossings.json        交叉路口
  *   public/data/roads-index.json  題庫索引：id、正式名稱、所屬區、基底路名、段號
  *   data/stats.txt                 統計（每區題數、總題數、排除數）
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1003,17 +1006,48 @@ async function main() {
     quantize(simplifyTopo(presimplify(topology(objs as any) as any), minW) as any, q);
   const topo = simplifyAll({ roads: roadFC, districts: districtFC });
 
-  // 底層路網：所有道路（含巷弄、沒名字的），只畫極淡的線，不算題目；另存一個檔，地圖載好後才載
-  const inArea = (cs: Coord[]) => {
+  // 按區切檔：區界一個檔（首頁縮圖要用，開站就載）；道路、底層路網每區一個檔，只載選中的區
+  await rm(path.join(OUT, 'roads'), { recursive: true, force: true });
+  await rm(path.join(OUT, 'base'), { recursive: true, force: true });
+  for (const old of ['map.topo.json', 'base.topo.json']) await rm(path.join(OUT, old), { force: true });
+  await mkdir(path.join(OUT, 'roads'), { recursive: true });
+  await mkdir(path.join(OUT, 'base'), { recursive: true });
+  await writeFile(path.join(OUT, 'districts.topo.json'), JSON.stringify(
+    quantize(topology({ districts: topoFeature(topo, topo.objects.districts) } as any) as any, 1e5)));
+  // 道路先整體簡化（共用路口不會跑掉），再分到各區；跨區的路每個區都放一份，幾何完全一樣
+  const simplifiedRoads = (topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>).features;
+  let roadBytes = 0;
+  for (const d of districts) {
+    const feats = simplifiedRoads.filter((f) => roads[Number(f.id) - 1].districts.includes(d.name));
+    const json = JSON.stringify(quantize(topology({ roads: { type: 'FeatureCollection', features: feats } } as any) as any, 1e5));
+    roadBytes += json.length;
+    await writeFile(path.join(OUT, 'roads', `${d.code}.topo.json`), json);
+  }
+
+  // 底層路網：所有道路（含巷弄、沒名字的），只畫極淡的線，不算題目；地圖載好後才載
+  const whichDistrict = (cs: Coord[]) => {
     const m = cs[Math.floor(cs.length / 2)];
-    return districts.some((d) => m[0] >= d.bbox[0] && m[0] <= d.bbox[2] && m[1] >= d.bbox[1] && m[1] <= d.bbox[3] && pointInDistrict(d, m[0], m[1]));
+    return districts.find((d) => m[0] >= d.bbox[0] && m[0] <= d.bbox[2] && m[1] >= d.bbox[1] && m[1] <= d.bbox[3] && pointInDistrict(d, m[0], m[1]));
   };
-  const baseLines = mergeLines(baseWays.filter((w) => inArea(w.coords)).map((w) => w.coords));
-  const baseTopo = simplifyAll({
-    net: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: baseLines } }] },
-  } as any, 3e-9, 4e4); // 只是背景，簡化多一點、精度約 2 公尺就夠
-  await writeFile(path.join(OUT, 'base.topo.json'), JSON.stringify(baseTopo));
-  await writeFile(path.join(OUT, 'map.topo.json'), JSON.stringify(topo));
+  const baseBy = new Map<string, Coord[][]>();
+  for (const w of baseWays) {
+    const d = whichDistrict(w.coords);
+    if (!d) continue;
+    let arr = baseBy.get(d.code);
+    if (!arr) baseBy.set(d.code, (arr = []));
+    arr.push(w.coords);
+  }
+  let baseBytes = 0;
+  for (const d of districts) {
+    const lines = mergeLines(baseBy.get(d.code) ?? []);
+    const t = simplifyAll({
+      net: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } }] },
+    } as any, 3e-9, 4e4); // 只是背景，簡化多一點、精度約 2 公尺就夠
+    const json = JSON.stringify(t);
+    baseBytes += json.length;
+    await writeFile(path.join(OUT, 'base', `${d.code}.topo.json`), json);
+  }
+  console.log(`   道路 ${districts.length} 檔 ${(roadBytes / 1e6).toFixed(1)} MB，底層路網 ${(baseBytes / 1e6).toFixed(1)} MB`);
 
   const aliases: Record<string, string> = {};
   for (const [canon, alts] of Object.entries(overrides.aliases)) for (const a of alts) aliases[nameKey(a)] = displayName(canon);
@@ -1070,7 +1104,6 @@ async function main() {
   await writeFile(path.join(OUT, 'roads-index.json'), JSON.stringify(index));
 
   // 6. 統計 -----------------------------------------------------------------
-  const sizeTopo = Buffer.byteLength(JSON.stringify(topo));
   const sizeIdx = Buffer.byteLength(JSON.stringify(index));
   const lines: string[] = [];
   const log = (s = '') => { lines.push(s); console.log(s); };
@@ -1126,8 +1159,7 @@ async function main() {
   log(`  雙線道路（分隔島兩側、慢車道）合到中心線：移動 ${dualMoved} 個點`);
   log(`  不到 ${FRAGMENT_M} 公尺的零碎小段（同區有更長的同名路，或官方這區沒有）→ 略過：${fragDropped} 段`);
   log('');
-  log(`底層路網 base.topo.json ${(Buffer.byteLength(JSON.stringify(baseTopo)) / 1e6).toFixed(2)} MB（縮放 13 以上才顯示）`);
-  log(`輸出檔案大小：map.topo.json ${(sizeTopo / 1e6).toFixed(2)} MB、roads-index.json ${(sizeIdx / 1e6).toFixed(2)} MB，合計 ${((sizeTopo + sizeIdx) / 1e6).toFixed(2)} MB`);
+  log(`輸出檔案大小（按區切檔，只載選中的區）：題目道路 41 檔共 ${(roadBytes / 1e6).toFixed(2)} MB、底層路網 41 檔共 ${(baseBytes / 1e6).toFixed(2)} MB（縮放 13 以上才顯示）、roads-index.json ${(sizeIdx / 1e6).toFixed(2)} MB`);
   log(`耗時 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
 
   // 給人工檢查用：所有排除的名稱

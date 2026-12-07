@@ -1,9 +1,8 @@
 import { Map as MLMap, Marker, Popup, setWorkerUrl, type GeoJSONSource, type ExpressionSpecification } from 'maplibre-gl';
-import { feature as topoFeature } from 'topojson-client';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Feature, FeatureCollection, MultiLineString } from 'geojson';
-import { roadBounds, unionBounds, districtBounds, type Bounds, type GameData } from './data';
+import { loadBaseNet, roadBounds, unionBounds, districtBounds, type Bounds, type GameData } from './data';
 
 setWorkerUrl(workerUrl);
 
@@ -106,18 +105,27 @@ export class QuizMap {
         'line-opacity': ['interpolate', ['linear'], ['zoom'], 9, ['match', ['get', 'c'], 3, 0.9, 2, 0.75, 0.45], 13, 1],
       },
     });
-    // 已答／未答：用 feature-state 控制，畫在灰線上面
+    // 已答：綠色實線；沒答到：橘紅虛線（色盲也分得出來）。用 feature-state 控制，畫在灰線上面
+    m.addLayer({
+      id: 'roads-missed', type: 'line', source: 'roads',
+      layout: { 'line-cap': 'butt', 'line-join': 'round' },
+      paint: {
+        'line-color': COLORS.missed,
+        'line-width': widthExpr(1.5, 0.8),
+        'line-dasharray': [2, 1.4],
+        'line-opacity': ['case',
+          ['boolean', ['feature-state', 'answered'], false], 0,
+          ['boolean', ['feature-state', 'missed'], false], 0.95,
+          0],
+      },
+    });
     m.addLayer({
       id: 'roads-state', type: 'line', source: 'roads',
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: {
-        'line-color': ['case', ['boolean', ['feature-state', 'answered'], false], COLORS.answered, COLORS.missed],
-        // 已答＝綠、沒答到＝橘紅，一眼分得出來
+        'line-color': COLORS.answered,
         'line-width': widthExpr(1.5, 0.8),
-        'line-opacity': ['case',
-          ['boolean', ['feature-state', 'answered'], false], 1,
-          ['boolean', ['feature-state', 'missed'], false], 0.9,
-          0],
+        'line-opacity': ['case', ['boolean', ['feature-state', 'answered'], false], 1, 0],
       },
     });
     // 答對時亮一下（只在事件發生時）
@@ -148,18 +156,16 @@ export class QuizMap {
       layout: { 'line-join': 'round' },
       paint: { 'line-color': COLORS.ink, 'line-width': widthExpr(1.2, 1.6), 'line-dasharray': [2.2, 1.4] },
     });
-    this.loadNet();
   }
 
-  /** 底層路網另外一個檔，地圖好了才載，不拖慢開局 */
-  private async loadNet() {
-    try {
-      const res = await fetch(`${import.meta.env.BASE_URL}data/base.topo.json`);
-      if (!res.ok) return;
-      const topo = await res.json();
-      const fc = topoFeature(topo, topo.objects.net) as any;
-      (this.map.getSource('net') as GeoJSONSource | undefined)?.setData(fc);
-    } catch { /* 底層路網只是裝飾，載不到就算了 */ }
+  /** 底層路網：每區一個檔，地圖好了才載，不拖慢開局 */
+  private netKey = '';
+  private async loadNet(districtNames: string[]) {
+    const key = [...districtNames].sort().join(',');
+    if (key === this.netKey) return;
+    this.netKey = key;
+    const fc = await loadBaseNet(this.data, districtNames);
+    if (this.netKey === key) (this.map.getSource('net') as GeoJSONSource | undefined)?.setData(fc);
   }
 
   /**
@@ -214,6 +220,7 @@ export class QuizMap {
     await this.ready;
     this.districtNames = districtNames;
     this.poolIds = ids;
+    void this.loadNet(districtNames);
     const dfs = districtNames.map((n) => this.data.districtFeatures.get(n)).filter(Boolean) as Feature[];
     (this.map.getSource('districts') as GeoJSONSource).setData({ type: 'FeatureCollection', features: dfs });
     const rfs = ids.flatMap((id) => {
