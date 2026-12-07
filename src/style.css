@@ -222,6 +222,35 @@ html.kb-open .dock { padding-bottom: 8px; }
 .fb-hint { border-left: 4px solid var(--sign); }
 .fb-sub { display: block; color: var(--ink-2); font-size: 13px; margin-top: 2px; }
 
+/* 答對時路名牌下面的小字：有分段的路寫「一段到七段」，同名路寫是哪裡 */
+.sign-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.sign-note {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 2px 8px; font-size: 13px; color: var(--ink-2);
+}
+
+/* 同名的路在好幾個地方：選是哪裡 */
+.picker { margin-bottom: 8px; }
+.picker-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.picker-q { font-size: 15px; }
+.picker-q b { font-weight: 700; }
+.picker-cancel { min-height: 44px; flex: none; }
+/* 手機鍵盤打開時可視高度變小，選項區跟著縮，地圖才不會被擠沒 */
+.picker-opts { display: flex; flex-wrap: wrap; gap: 6px; max-height: calc(var(--vvh, 100dvh) * 0.28); overflow-y: auto; }
+.pick {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px;
+  font: inherit; font-size: 15px; color: var(--ink); background: #fff;
+  border: 1px solid var(--ink); border-radius: var(--radius); cursor: pointer;
+}
+.pick:hover { background: var(--hover); }
+.pick:disabled { color: var(--ink-3); background: var(--bg); border-color: var(--line); cursor: default; }
+.pick-no {
+  display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 4px;
+  font-size: 12px; color: var(--ink-2); border: 1px solid var(--line); border-radius: 3px;
+}
+.pick-done { font-size: 12px; }
+@media (pointer: coarse) { .pick-no { display: none; } }
+
 /* ---------------------------------------------------------------- 路名牌 */
 .sign {
   display: inline-block; padding: 3px; border-radius: 5px;

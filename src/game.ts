@@ -1,4 +1,4 @@
-import { buildPool, districtBounds, type GameData, type RoadEntry, segLabel } from './data';
+import { buildPool, districtBounds, placeLabel, segRange, type GameData, type RoadEntry } from './data';
 import { QuizMap } from './map';
 import { Matcher } from './match';
 import { buildSign } from './sign';
@@ -58,15 +58,16 @@ class Feedback {
   el = h('div', { class: 'feedback', 'aria-live': 'polite' });
   private timer = 0;
 
-  sign(name: string, en?: string) {
+  sign(name: string, en?: string, note?: string) {
     this.reset();
     const s = buildSign(name, en);
     s.classList.add('sign-pop');
-    this.el.append(s);
+    const wrap = h('div', { class: 'sign-wrap' }, s, note ? h('div', { class: 'sign-note' }, note) : null);
+    this.el.append(wrap);
     this.timer = window.setTimeout(() => {
-      s.classList.add('sign-out');
+      wrap.classList.add('sign-out');
       this.timer = window.setTimeout(() => this.reset(), 260);
-    }, 1500);
+    }, note ? 2000 : 1500);
   }
 
   text(parts: (string | Node)[], tone: 'info' | 'bad' | 'hint' = 'info', holdMs = 0) {
@@ -117,7 +118,9 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     h('button', { class: 'btn', type: 'button', onclick: () => handlers.onExit() }, '回開始畫面'),
   );
   const showEndRow = () => { form.hidden = true; endRow.hidden = false; };
-  const dock = h('div', { class: 'dock' }, feedback.el, form, endRow);
+  // 同名的路在好幾個地方：打完路名後在輸入框上面讓玩家選是哪裡
+  const picker = h('div', { class: 'picker', hidden: true, role: 'group', 'aria-label': '選是哪裡的路' });
+  const dock = h('div', { class: 'dock' }, feedback.el, picker, form, endRow);
   const sideBody = h('div', { class: 'side-body' });
   const sideClose = h('button', { class: 'btn side-close', onclick: () => openSide(false) }, '關閉');
   const side = h('aside', { class: 'side' },
@@ -207,9 +210,16 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   // ---- 鍵盤快捷鍵 ----------------------------------------------------------
   const onKey = (e: KeyboardEvent) => {
     if (e.isComposing || e.keyCode === 229) return; // 注音／倉頡選字中
+    if (picking && /^[1-9]$/.test(e.key) && !input.value && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // 選地方：按數字鍵（輸入框是空的時候）
+      const r = picking[Number(e.key) - 1];
+      if (r && !answered.has(r.id)) { e.preventDefault(); choosePlace(r); }
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       if (game.classList.contains('side-open') && !isWide()) { openSide(false); return; }
+      if (picking) { closePicker(); return; }
       if (mode === 'free') { input.value = ''; feedback.reset(); }
       else skip();
     } else if (e.key === 'Tab') {
@@ -282,15 +292,13 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     (freeSide.bar.firstChild as HTMLElement).style.width = `${total ? (got / total) * 100 : 0}%`;
     districtRows();
     clear(freeSide.recent);
-    const shown = new Set<string>();
-    for (const key of st.log) {
-      if (shown.has(key)) continue;
-      shown.add(key);
-      const rs = matcher.roadsWithKey(key);
-      if (!rs.length) continue;
-      const li = h('li', {}, roadButton(rs[0], rs.length > 1 ? `${rs.length} 處` : undefined, 'correct'));
-      li.firstElementChild!.addEventListener('click', () => qm.focus(rs.map((r) => ({ id: r.id, kind: 'correct' as const }))));
-      freeSide.recent.append(li);
+    const shown = new Set<number>();
+    for (const id of st.log) {
+      if (shown.has(id)) continue;
+      shown.add(id);
+      const r = data.byId.get(id);
+      if (!r) continue;
+      freeSide.recent.append(h('li', {}, roadButton(r, undefined, 'correct')));
       if (shown.size >= 200) break;
     }
     if (!st.log.length) freeSide.recent.append(h('li', { class: 'note' }, '還沒有答對的路。'));
@@ -362,6 +370,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const st = session.free!;
     if (st.ended) return;
     st.ended = why;
+    closePicker();
     const missed = poolIds.filter((id) => !answered.has(id));
     qm.setState(missed, 'missed');
     input.disabled = true;
@@ -378,44 +387,84 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (!isWide()) openSide(true);
   };
 
+  /** 答對一條路：亮起來、閃一下、跳路名牌 */
+  const answerRoad = (r: RoadEntry) => {
+    const st = session.free!;
+    answered.add(r.id);
+    st.answered = [...answered];
+    st.log.unshift(r.id);
+    qm.setState([r.id], 'answered');
+    qm.flash([r.id]);
+    const en = r.en ?? matcher.roadsWithKey(r.key).find((o) => o.en)?.en;
+    const notes: string[] = [];
+    if (r.segs.length > 1) notes.push(segRange(r.segs));
+    if (matcher.countKey(r.key) > 1) notes.push(placeLabel(r));
+    feedback.sign(r.name, en, notes.join('・') || undefined);
+    renderFree();
+    persist();
+    if (answered.size === pool.length) endFree('done');
+  };
+
+  let picking: RoadEntry[] | null = null;
+  const closePicker = () => {
+    picking = null;
+    picker.hidden = true;
+    clear(picker);
+  };
+  const choosePlace = (r: RoadEntry) => {
+    closePicker();
+    answerRoad(r);
+    refocus();
+  };
+  const openPicker = (name: string, roads: RoadEntry[]) => {
+    const order = new Map(data.districts.map((d, i) => [d.name, i]));
+    const first = (r: RoadEntry) => Math.min(...r.districts.map((d) => order.get(d) ?? 99));
+    picking = roads.slice().sort((a, b) => first(a) - first(b));
+    clear(picker);
+    const cancel = h('button', { class: 'btn btn-quiet picker-cancel', type: 'button', onclick: () => { closePicker(); refocus(); } }, '取消');
+    keepFocus(cancel);
+    const opts = h('div', { class: 'picker-opts' });
+    picking.forEach((r, i) => {
+      const done = answered.has(r.id);
+      const b = h('button', {
+        class: 'pick', type: 'button', disabled: done,
+        'aria-label': `${placeLabel(r)}${done ? '（已答）' : ''}`,
+        onclick: () => choosePlace(r),
+      },
+      i < 9 ? h('span', { class: 'pick-no mono' }, String(i + 1)) : null,
+      h('span', { class: 'pick-name' }, placeLabel(r)),
+      done ? h('span', { class: 'pick-done' }, '已答') : null);
+      keepFocus(b);
+      opts.append(b);
+    });
+    picker.append(
+      h('div', { class: 'picker-head' },
+        h('div', { class: 'picker-q' }, h('b', {}, name), ` 有 ${picking.length} 條，你說的是哪裡的？`),
+        cancel),
+      opts,
+    );
+    picker.hidden = false;
+  };
+
   const submitFree = () => {
     const st = session.free!;
     if (st.ended) return;
     const raw = input.value;
     const res = matcher.lookup(raw);
+    if (res.kind === 'empty') return;
+    closePicker();
     switch (res.kind) {
-      case 'empty':
-        return;
       case 'match': {
-        const fresh = res.roads.filter((r) => !answered.has(r.id));
-        const r0 = res.roads[0];
         input.value = '';
+        const fresh = res.roads.filter((r) => !answered.has(r.id));
         if (!fresh.length) {
-          feedback.text([`${r0.name} 答過了`], 'info', 2200);
+          feedback.text([res.roads.length > 1 ? `${res.name}（${res.roads.length} 條）都答過了` : `${res.name} 答過了`], 'info', 2200);
           qm.flash(res.roads.map((r) => r.id));
           return;
         }
-        fresh.forEach((r) => answered.add(r.id));
-        st.answered = [...answered];
-        st.log.unshift(res.key);
-        qm.setState(fresh.map((r) => r.id), 'answered');
-        qm.flash(fresh.map((r) => r.id));
-        feedback.sign(r0.name, res.roads.find((r) => r.en)?.en);
-        renderFree();
-        persist();
-        if (answered.size === pool.length) endFree('done');
-        return;
-      }
-      case 'base': {
-        const done = res.segs.filter((s) => s.roads.every((r) => answered.has(r.id)));
-        const todo = res.segs.filter((s) => !done.includes(s));
-        const parts: (string | Node)[] = [];
-        if (res.askedSeg !== null) parts.push(`${res.base}沒有${segLabel(res.askedSeg)}。`);
-        parts.push(`${res.base}共 `, h('b', { class: 'mono' }, String(res.segs.length)), ' 段，已答 ', h('b', { class: 'mono' }, String(done.length)), ' 段');
-        if (todo.length) parts.push(h('span', { class: 'fb-sub' }, `還沒答：${todo.map((s) => segLabel(s.seg)).join('、')}`));
-        feedback.text(parts, 'hint');
-        // 保留輸入，方便直接補上「二段」
-        if (res.askedSeg !== null) input.select();
+        feedback.reset();
+        if (res.roads.length === 1) answerRoad(res.roads[0]);
+        else openPicker(res.name, res.roads);
         return;
       }
       case 'outside':
@@ -539,7 +588,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
         h('div', { class: 'qbar-label' }, '在地圖上點出'),
         h('div', { class: 'qbar-name' }, r.name),
       );
-      if (dup) qbar.append(h('div', { class: 'qbar-hint' }, `（${r.districts.join('、')}的這一條；同名的其他路也算對）`));
+      if (dup) qbar.append(h('div', { class: 'qbar-hint' }, `（${placeLabel(r)}的這一條；別的地方的同名路也算對）`));
     } else {
       qbar.append(h('div', { class: 'qbar-label' }, '深色的這條路叫什麼？'));
     }
@@ -601,14 +650,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const raw = input.value;
     const key = matcher.keyOf(raw);
     if (!key) return;
-    if (key !== r.key) {
-      // 只打基底路名：提醒要打段號，不算錯（也不透露對不對）
-      const res = matcher.lookup(raw);
-      if (res.kind === 'base' && res.askedSeg === null) {
-        feedback.text([`${res.base}有分段，要打出是哪一段`], 'hint', 2600);
-        return;
-      }
-    }
+    // 打路名就好，有沒有打段號都算
     const ok = key === r.key;
     record({ id: r.id, ok, given: raw.trim() });
     if (ok) { qm.focus([{ id: r.id, kind: 'correct' }]); qm.flash([r.id]); }

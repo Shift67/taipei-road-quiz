@@ -47,8 +47,8 @@ const QUIZ_TYPES = new Set([
 const CLASS_RANK: Record<string, number> = { trunk: 3, primary: 3, secondary: 2, tertiary: 1 };
 
 const CITY_ORDER = ['台北市', '新北市'];
-/** 同名路段相距多遠以內視為同一條路（公尺） */
-const CLUSTER_TOL_M = 400;
+/** 同名路段相距多遠以內視為同一條路（公尺）。各段算同一條路；隧道、橋梁排除後留下的缺口也要接得起來 */
+const CLUSTER_TOL_M = Number(process.env.CLUSTER_TOL_M ?? 1000);
 /** 簡化容許誤差（公尺） */
 const SIMPLIFY_TOL_M = 3;
 /** 一條路在某區要有多長（或占總長多少）才算「經過」該區 */
@@ -445,7 +445,8 @@ async function main() {
     e.ways++; e.names.add(name);
     excluded.set(reason, e);
   };
-  let outOfArea = 0, multiValue = 0, renamedByOverride = 0, serviceRescued = 0, boundaryAdded = 0;
+  let outOfArea = 0, multiValue = 0, renamedByOverride = 0, serviceRescued = 0, boundaryAdded = 0, sameDistrictMerged = 0;
+  let svcDropped = 0, fragDropped = 0;
   const outsideSample: Coord[] = [];
   const kept: WayRec[] = [];
   for (const el of rawWays.values()) {
@@ -498,15 +499,21 @@ async function main() {
   }
 
   // 4. 同名分組 → 依空間連通拆成獨立的路 --------------------------------------
-  console.log('4. 同名路段合併（相距 ' + CLUSTER_TOL_M + 'm 內視為同一條路）');
+  // 一條路的各段（中山北路一段～七段）合成一題；不同地方的同名路是不同的題目
+  console.log('4. 同名路段合併（各段合成一條路；相距 ' + CLUSTER_TOL_M + 'm 內視為同一條路）');
   const groups = new Map<string, WayRec[]>();
   for (const w of kept) {
-    const g = groups.get(w.key) ?? [];
+    const bk = nameKey(splitSegment(w.name).base);
+    const g = groups.get(bk) ?? [];
     g.push(w);
-    groups.set(w.key, g);
+    groups.set(bk, g);
   }
   interface Road {
-    name: string; key: string; base: string; seg: number | null; en?: string; cls: number;
+    /** 路名（不含段） */
+    name: string; key: string;
+    /** 有哪幾段（沒分段的路是空陣列） */
+    segs: number[];
+    en?: string; cls: number;
     districts: string[]; lines: Coord[][]; len: number; cx: number; cy: number;
     /** 整段都是 OSM 的 service 路段（靠官方路名救回來的） */
     svc: boolean;
@@ -540,9 +547,8 @@ async function main() {
       arr.push(w);
       clusters.set(r, arr);
     });
-    for (const cws of clusters.values()) {
-      const name = mode(cws.map((w) => w.name))!;
-      const { base, seg } = splitSegment(name);
+    // 每個群組先算所屬區
+    const districtsOf = (cws: WayRec[]) => {
       const credit = new Map<number, number>();
       let total = 0;
       for (const w of cws) for (const [d, l] of w.credit) {
@@ -553,51 +559,62 @@ async function main() {
       let best = -1, bestL = -1;
       for (const [d, l] of credit) if (l > bestL) { best = d; bestL = l; }
       const ds = [...credit].filter(([d, l]) => d === best || l >= DISTRICT_MIN_M || l >= DISTRICT_MIN_RATIO * total)
-        .map(([d]) => d).sort((a, b) => a - b).map((d) => districts[d].name);
+        .map(([d]) => districts[d].name);
       // 沿著區界的路：官方資料說隔壁區也有這條路、而且路離該區很近，就也算進去
-      const baseKey = nameKey(base);
       for (const d of districts) {
-        if (ds.includes(d.name) || !officialHas(d.name, baseKey)) continue;
+        if (ds.includes(d.name) || !officialHas(d.name, key)) continue;
         if (nearDistrict(cws.map((w) => w.coords), d, BOUNDARY_TOL_M)) { ds.push(d.name); boundaryAdded++; }
       }
-      ds.sort((a, b) => districts.findIndex((d) => d.name === a) - districts.findIndex((d) => d.name === b));
+      return { ds, total };
+    };
+    let protos = [...clusters.values()].map((cws) => ({ cws, ...districtsOf(cws), svc: cws.every((w) => w.hw === 'service') }));
+    // 合併前先丟掉兩種雜訊，免得把遠處的停車場、殘段併進主路：
+    // 只有 service 路段、同區已有同名主路的（停車場、側車道）；不到 50 公尺、同區有更長同名路的殘段
+    const shares = (a: { ds: string[] }, b: { ds: string[] }) => a.ds.some((d) => b.ds.includes(d));
+    protos = protos.filter((p) => {
+      if (p.svc && protos.some((o) => o !== p && !o.svc && shares(o, p))) { svcDropped++; return false; }
+      if (p.total < FRAGMENT_M && protos.some((o) => o !== p && o.total > p.total && shares(o, p))) { fragDropped++; return false; }
+      return true;
+    });
+    // 同一區裡不會有兩條同名的路（門牌規則），所以同名、又經過同一區的群組算同一條路
+    // （例如隧道、高架排除後被切成好幾塊的公路）
+    const pu = new UnionFind(protos.length);
+    for (let i = 0; i < protos.length; i++) for (let j = i + 1; j < protos.length; j++) {
+      if (protos[i].ds.some((d) => protos[j].ds.includes(d))) pu.union(i, j);
+    }
+    const merged = new Map<number, typeof protos>();
+    protos.forEach((p, i) => {
+      const r = pu.find(i);
+      merged.set(r, [...(merged.get(r) ?? []), p]);
+    });
+    if (merged.size < protos.length) sameDistrictMerged += protos.length - merged.size;
+    for (const ps of merged.values()) {
+      const cws = ps.flatMap((p) => p.cws);
+      const name = mode(cws.map((w) => splitSegment(w.name).base))!;
+      const segs = [...new Set(cws.map((w) => splitSegment(w.name).seg).filter((v): v is number => v !== null))].sort((a, b) => a - b);
+      const dset = new Set(ps.flatMap((p) => p.ds));
+      const ds = districts.map((d) => d.name).filter((n) => dset.has(n));
+      const total = ps.reduce((n, p) => n + p.total, 0);
       const lines = mergeLines(cws.map((w) => w.coords)).map((l) => simplify(l, SIMPLIFY_TOL_M));
       let cx = 0, cy = 0, n = 0;
       for (const l of lines) for (const c of l) { cx += c[0]; cy += c[1]; n++; }
       roads.push({
-        name, key, base, seg, en: mode(cws.map((w) => w.en)), districts: ds, lines, len: total,
+        name, key, segs, en: mode(cws.map((w) => w.en)), districts: ds, lines, len: total,
         cls: Math.max(...cws.map((w) => CLASS_RANK[w.hw] ?? 0)), cx: cx / n, cy: cy / n,
         svc: cws.every((w) => w.hw === 'service'),
       });
     }
   }
 
-  // 只有 service 路段組成、而且同一區已經有同名主路的，多半是停車場或側車道，丟掉
-  let svcDropped = 0;
+  // 不到 50 公尺、官方資料這區也沒有這條路的零碎小段，多半是 OSM 標錯，出題也看不到，丟掉
   for (let i = roads.length - 1; i >= 0; i--) {
     const r = roads[i];
-    if (!r.svc) continue;
-    if (roads.some((o) => o !== r && !o.svc && o.key === r.key && o.districts.some((d) => r.districts.includes(d)))) {
-      roads.splice(i, 1);
-      svcDropped++;
-    }
-  }
-
-  // 不到 50 公尺的零碎小段：同區已有同基底的路（例如另外標了段號的主路）、
-  // 或官方資料這區沒有這條路，多半是 OSM 標錯或殘段，出題也看不到，丟掉
-  let fragDropped = 0;
-  for (let i = roads.length - 1; i >= 0; i--) {
-    const r = roads[i];
-    if (r.len >= FRAGMENT_M) continue;
-    const bk = nameKey(r.base);
-    const dup = roads.some((o) => o !== r && nameKey(o.base) === bk && o.len > r.len && o.districts.some((d) => r.districts.includes(d)));
-    const unofficial = !r.districts.some((d) => officialHas(d, bk));
-    if (dup || unofficial) { roads.splice(i, 1); fragDropped++; }
+    if (r.len < FRAGMENT_M && !r.districts.some((d) => officialHas(d, r.key))) { roads.splice(i, 1); fragDropped++; }
   }
 
   // overrides：districtFix
   for (const [nm, fix] of Object.entries(overrides.districtFix)) {
-    const k = nameKey(nm);
+    const k = splitSegment(nameKey(nm)).base;
     for (const r of roads) if (r.key === k) {
       const s = new Set(r.districts);
       fix.add?.forEach((d) => s.add(d));
@@ -639,7 +656,8 @@ async function main() {
       bbox: d.bbox.map((v) => Math.round(v * 1e5) / 1e5),
     })),
     roads: roads.map((r, i) => ({
-      id: i + 1, name: r.name, districts: r.districts, base: r.base, seg: r.seg,
+      id: i + 1, name: r.name, districts: r.districts,
+      ...(r.segs.length ? { segs: r.segs } : {}),
       ...(r.en ? { en: r.en } : {}), cls: r.cls, len: Math.round(r.len),
     })),
     aliases,
@@ -656,15 +674,15 @@ async function main() {
   log('================ 統計 ================');
   log(`資料日期：${new Date().toISOString().slice(0, 10)}（Overpass 快取：${path.relative(ROOT, CACHE)}/overpass）`);
   log('');
-  log('每區題數（跨區的路在每個經過的區都算一次）：');
+  log('每區題數（一條路的各段合成一題；跨區的路在每個經過的區都算一次）：');
   for (const city of CITY_ORDER) {
     const ds = districts.filter((d) => d.city === city);
     const cityRoads = roads.filter((r) => r.districts.some((n) => ds.some((d) => d.name === n)));
     log(`【${city}】${ds.length} 區，去重後 ${cityRoads.length} 題`);
     for (const d of ds) {
       const rs = roads.filter((r) => r.districts.includes(d.name));
-      const names = new Set(rs.map((r) => r.base));
-      log(`  ${d.name.padEnd(4, '　')} ${pad(rs.length, 5)} 題（${pad(names.size, 4)} 條基底路名）`);
+      const segd = rs.filter((r) => r.segs.length).length;
+      log(`  ${d.name.padEnd(4, '　')} ${pad(rs.length, 5)} 題（其中 ${pad(segd, 3)} 條有分段）`);
     }
   }
   const multi = roads.filter((r) => r.districts.length > 1).length;
@@ -672,7 +690,8 @@ async function main() {
   for (const r of roads) dupNames.set(r.key, (dupNames.get(r.key) ?? 0) + 1);
   log('');
   log(`總題數（去重）：${roads.length}`);
-  log(`  不同路名：${dupNames.size}；同名但不相連（不同地方的同名路）額外 ${roads.length - dupNames.size} 題`);
+  log(`  不同路名：${dupNames.size}；同名但在不同地方（自由輸入時要選是哪裡）額外 ${roads.length - dupNames.size} 題`);
+  log(`  有分段的路：${roads.filter((r) => r.segs.length).length}（共 ${roads.reduce((n, r) => n + r.segs.length, 0)} 段）`);
   log(`  跨區的路：${multi}`);
   log(`  收錄的 OSM way：${kept.length}`);
   log('');
@@ -691,8 +710,9 @@ async function main() {
   log(`用內政部全國路名資料（${moi.year} 年）校對：`);
   log(`  OSM 標成 service、但官方有這條路 → 收錄：${serviceRescued} 條 way`);
   log(`  沿區界的路，依官方資料補上隔壁區：${boundaryAdded} 次`);
+  log(`  同名、經過同一區、但中間斷開（隧道、高架被排除等）→ 合成一條：${sameDistrictMerged} 段`);
   log(`  只有 service 路段、同區已有同名主路（停車場、側車道）→ 略過：${svcDropped} 段`);
-  log(`  不到 ${FRAGMENT_M} 公尺的零碎小段（同區已有同名路，或官方這區沒有）→ 略過：${fragDropped} 段`);
+  log(`  不到 ${FRAGMENT_M} 公尺的零碎小段（同區有更長的同名路，或官方這區沒有）→ 略過：${fragDropped} 段`);
   log('');
   log(`輸出檔案大小：map.topo.json ${(sizeTopo / 1e6).toFixed(2)} MB、roads-index.json ${(sizeIdx / 1e6).toFixed(2)} MB，合計 ${((sizeTopo + sizeIdx) / 1e6).toFixed(2)} MB`);
   log(`耗時 ${((Date.now() - t0) / 1000).toFixed(1)} 秒`);
@@ -707,7 +727,7 @@ async function main() {
   const oursByDistrict = new Map<string, Set<string>>();
   for (const r of roads) for (const d of r.districts) {
     const set = oursByDistrict.get(d) ?? new Set<string>();
-    set.add(nameKey(r.base));
+    set.add(r.key);
     oursByDistrict.set(d, set);
   }
   const cov: string[] = [`# 題庫 vs 內政部全國路名資料（${moi.year} 年）`, '', '只比對以「路」「街」「大道」結尾的基底路名（不分段）。', ''];

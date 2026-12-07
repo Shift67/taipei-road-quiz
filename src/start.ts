@@ -112,7 +112,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers,
       if (!selected.size) {
         summary.append('還沒選區');
       } else {
-        const n = m === 'free' ? pool.length : m === 'guess' ? pool.length : new Set(pool.map((r) => r.key)).size;
+        const n = m === 'free' ? pool.length : new Set(pool.map((r) => r.key)).size;
         const q = count === 'all' ? n : Math.min(count, n);
         summary.append(
           `已選 `, h('span', { class: 'mono' }, String(selected.size)), ` 區・`,

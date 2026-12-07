@@ -6,14 +6,13 @@ export interface RoadEntry {
   id: number;
   name: string;
   districts: string[];
-  base: string;
-  seg: number | null;
+  /** 這條路有哪幾段（沒分段是空陣列）；各段合成一題 */
+  segs: number[];
   en?: string;
   cls: number;
   len: number;
   /** 比對用 key（臺→台） */
   key: string;
-  baseKey: string;
 }
 
 export interface DistrictEntry {
@@ -45,6 +44,20 @@ export function segLabel(seg: number): string {
   return numToZh(seg) + '段';
 }
 
+/** 「一段到七段」這種說明；只有一段時寫「一段」 */
+export function segRange(segs: number[]): string {
+  if (!segs.length) return '';
+  const contiguous = segs.every((s, i) => i === 0 || s === segs[i - 1] + 1);
+  if (segs.length === 1) return segLabel(segs[0]);
+  if (contiguous) return `${numToZh(segs[0])}段到${segLabel(segs[segs.length - 1])}`;
+  return segs.map(segLabel).join('、');
+}
+
+/** 同名路有好幾條時，用所屬區分辨是哪一條 */
+export function placeLabel(r: RoadEntry): string {
+  return r.districts.join('・');
+}
+
 async function fetchJSON(url: string): Promise<any> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url}：HTTP ${res.status}`);
@@ -59,8 +72,8 @@ export async function loadData(): Promise<GameData> {
   ]);
   const roads: RoadEntry[] = index.roads.map((r: any) => ({
     ...r,
+    segs: r.segs ?? [],
     key: nameKey(r.name),
-    baseKey: nameKey(r.base),
   }));
   const byId = new Map(roads.map((r) => [r.id, r]));
   const roadFC = topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>;

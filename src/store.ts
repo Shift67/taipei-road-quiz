@@ -19,8 +19,8 @@ export interface QResult {
 
 export interface FreeState {
   answered: number[];
-  /** 答對順序（key），用來列出已答清單 */
-  log: string[];
+  /** 答對順序（路的 id，最新的在前面），用來列出已答清單 */
+  log: number[];
   timeLimitMin: number;
   ended: null | 'gaveup' | 'timeup' | 'done';
 }
