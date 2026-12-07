@@ -702,12 +702,18 @@ async function main() {
   // 4. 同名分組 → 依空間連通拆成獨立的路 --------------------------------------
   // 一條路的各段（中山北路一段～七段）合成一題；不同地方的同名路是不同的題目
   console.log('4. 同名路段合併（各段合成一條路；相距 ' + CLUSTER_TOL_M + 'm 內視為同一條路）');
+  // 分組的鍵是「縣市＋路名」：台北市和新北市的同名路（例如兩岸的環河北路）絕對不合併
+  const cityOf = (w: WayRec) => {
+    let best = -1, bl = -1;
+    for (const [d, l] of w.credit) if (d >= 0 && l > bl) { best = d; bl = l; }
+    return districts[best].city;
+  };
   const groups = new Map<string, WayRec[]>();
   for (const w of kept) {
-    const bk = nameKey(splitSegment(w.name).base);
-    const g = groups.get(bk) ?? [];
+    const gk = cityOf(w) + '|' + nameKey(splitSegment(w.name).base);
+    const g = groups.get(gk) ?? [];
     g.push(w);
-    groups.set(bk, g);
+    groups.set(gk, g);
   }
   interface Road {
     /** 路名（不含段） */
@@ -729,7 +735,8 @@ async function main() {
     for (const [v, c] of m) if (c > bc) { best = v; bc = c; }
     return best;
   };
-  for (const [key, ways] of groups) {
+  for (const [gk, ways] of groups) {
+    const [city, key] = gk.split('|');
     const xy = ways.map((w) => toXY(w.coords));
     const bb = xy.map((a) => {
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -755,7 +762,7 @@ async function main() {
       const credit = new Map<number, number>();
       let total = 0;
       for (const w of cws) for (const [d, l] of w.credit) {
-        if (d < 0) continue;
+        if (d < 0 || districts[d].city !== city) continue;
         credit.set(d, (credit.get(d) ?? 0) + l);
         total += l;
       }
@@ -765,7 +772,7 @@ async function main() {
         .map(([d]) => districts[d].name);
       // 沿著區界的路：官方資料說隔壁區也有這條路、而且路離該區很近，就也算進去
       for (const d of districts) {
-        if (ds.includes(d.name) || !officialHas(d.name, key)) continue;
+        if (d.city !== city || ds.includes(d.name) || !officialHas(d.name, key)) continue;
         if (nearDistrict(cws.map((w) => w.coords), d, BOUNDARY_TOL_M)) { ds.push(d.name); boundaryAdded++; }
       }
       return { ds, total };
@@ -1005,6 +1012,7 @@ async function main() {
   const simplifyAll = (objs: Record<string, FeatureCollection>, minW = SIMPLIFY_MIN_W, q = 1e5) =>
     quantize(simplifyTopo(presimplify(topology(objs as any) as any), minW) as any, q);
   const topo = simplifyAll({ roads: roadFC, districts: districtFC });
+  let straightWarnings = 0;
 
   // 按區切檔：區界一個檔（首頁縮圖要用，開站就載）；道路、底層路網每區一個檔，只載選中的區
   await rm(path.join(OUT, 'roads'), { recursive: true, force: true });
@@ -1016,6 +1024,32 @@ async function main() {
     quantize(topology({ districts: topoFeature(topo, topo.objects.districts) } as any) as any, 1e5)));
   // 道路先整體簡化（共用路口不會跑掉），再分到各區；跨區的路每個區都放一份，幾何完全一樣
   const simplifiedRoads = (topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>).features;
+  // 檢查：簡化後超過 300 公尺的直線，沿線要貼著 OSM 原本的路；沒貼著就是硬接出來的線（例如跨河）
+  {
+    let warned = 0;
+    for (const f of simplifiedRoads) {
+      const r = roads[Number(f.id) - 1];
+      const orig = r.ways.map((w) => toXY(w.coords));
+      const near = (x: number, y: number) => orig.some((q) => {
+        for (let k = 2; k < q.length; k += 2) {
+          const ax = q[k - 2], ay = q[k - 1], sx = q[k] - ax, sy = q[k + 1] - ay;
+          const l2 = sx * sx + sy * sy;
+          const t = l2 ? Math.max(0, Math.min(1, ((x - ax) * sx + (y - ay) * sy) / l2)) : 0;
+          if (Math.hypot(x - ax - t * sx, y - ay - t * sy) <= 40) return true;
+        }
+        return false;
+      });
+      for (const line of f.geometry.coordinates) for (let i = 1; i < line.length; i++) {
+        const a = line[i - 1] as Coord, b = line[i] as Coord;
+        if (segLen(a, b) <= 300) continue;
+        const xy = toXY([a, b]);
+        const bad = [0.25, 0.5, 0.75].some((t) => !near(xy[0] + (xy[2] - xy[0]) * t, xy[1] + (xy[3] - xy[1]) * t));
+        if (bad) { warned++; console.log(`   警告：${r.name}（${r.districts.join('、')}）有一段 ${Math.round(segLen(a, b))} 公尺的直線沒有對應 OSM 原始道路`); }
+      }
+    }
+    console.log(`   跨河／硬接直線檢查：${warned ? warned + ' 處警告' : '沒有問題'}`);
+    straightWarnings = warned;
+  }
   let roadBytes = 0;
   for (const d of districts) {
     const feats = simplifiedRoads.filter((f) => roads[Number(f.id) - 1].districts.includes(d.name));
@@ -1136,6 +1170,7 @@ async function main() {
   log(`  不同路名：${dupNames.size}；同名但在不同地方（自由輸入時要選是哪裡）額外 ${roads.length - dupNames.size} 題`);
   log(`  有分段的路：${roads.filter((r) => r.segs.length).length}（共 ${roads.reduce((n, r) => n + r.segs.length, 0)} 段）`);
   log(`  跨區的路：${multi}`);
+  log(`  超過 300 公尺、沒有對應 OSM 原始道路的直線（跨河硬接）：${straightWarnings} 處`);
   log(`  收錄的 OSM way：${kept.length}`);
   log('');
   log('排除：');
