@@ -1,4 +1,6 @@
 // 進度存在 localStorage：重新整理不會不見
+import type { Tier } from './data';
+
 export type Mode = 'free' | 'guess' | 'locate';
 
 export const MODE_LABEL: Record<Mode, string> = {
@@ -39,6 +41,8 @@ export interface Session {
   dataVersion: string;
   mode: Mode;
   districts: string[];
+  /** 難度（舊存檔沒有這欄 → 困難） */
+  tier?: Tier;
   startedAt: number;
   elapsedMs: number;
   free?: FreeState;
@@ -76,7 +80,7 @@ function write(k: string, v: unknown) {
 }
 
 export interface Prefs {
-  mode?: Mode; districts?: string[]; timeLimitMin?: number; count?: number | 'all';
+  mode?: Mode; districts?: string[]; timeLimitMin?: number; count?: number | 'all'; tier?: Tier;
   /** 自由輸入答對後自動飛過去（預設開） */
   autoFly?: boolean;
 }

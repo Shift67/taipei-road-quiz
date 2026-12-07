@@ -22,7 +22,7 @@ npm run build                   # 打包到 dist/
 | 來源 | 內容 |
 | --- | --- |
 | [taiwan-atlas](https://github.com/dkaoster/taiwan-atlas) `towns-10t.json` | 內政部鄉鎮市區界線（1:10000），取台北市、新北市 41 區 |
-| OpenStreetMap（Overpass API） | `highway` 帶 `name` 的路（題目）；所有 `highway`（底層路網）；`natural=water`、`water=river`、`waterway=riverbank`（水域） |
+| OpenStreetMap（Overpass API） | `route=bus` 公車路線、捷運站（重要度）；`highway` 帶 `name` 的路（題目）；所有 `highway`（底層路網）；`natural=water`、`water=river`、`waterway=riverbank`（水域） |
 | [內政部戶政司 全國路名資料](https://data.gov.tw/dataset/35321)（115 年） | 每區的官方路名清單，用來校對（不提供幾何） |
 
 處理流程（`scripts/build-data.ts`）：
@@ -39,13 +39,24 @@ npm run build                   # 打包到 dist/
 10. 水域：面積 ≥ 3 公頃的河面、海面從每個區的多邊形扣掉（turf `difference`），區界跟著河岸走。
 11. 簡化：所有路和區界一起轉成 TopoJSON，用 topojson-simplify（Visvalingam）做保留拓撲的簡化，共用的節點（路口）不會被移動，不會一條一條各自簡化造成路網斷開。
 
+12. 永遠不考的路（所有模式、所有難度）：合併後不到 150 公尺；全部是 `service`／`living_street`／`pedestrian` 等非一般道路；名稱含「社區」「新村」「產業道路」「便道」；山上的產業道路（只有 `unclassified`、500 公尺內沒有 primary～tertiary）。`overrides.json` 的 `famous` 清單不受影響。
+13. 重要度 `imp`（0～100）：道路等級 45%（trunk 100、primary 90、secondary 72、tertiary 52、unclassified 28、residential 22）＋長度 20%（150 公尺到 8 公里取對數）＋和幾條題目道路相交 15%（20 條以上滿分）＋公車路線經過的比例 12%（OSM `route=bus`）＋300 公尺內有捷運站 8%。知名街道直接 90。
+14. 難度 `t`：
+    - 簡單（1）：重要度 ≥ 50 的 trunk／primary／secondary、各區重要度前 20%（也要 ≥ 50）、知名街道；每區不到 15 題時，用重要度 ≥ 42 的路補到 15 題（小區最多補到一半）
+    - 普通（2）：簡單＋有 tertiary 路段的＋超過 400 公尺的 residential／unclassified＋重要度 ≥ 45
+    - 困難（3）：全部題目道路
+    - 每區三種難度各幾題印在 `data/stats.txt`
+15. 交叉路口：兩條題目道路共用的 OSM 節點，同一對路 300 公尺內的點合成一個，輸出 `crossings.json`。
+
+出題順序（看路猜名、看名找路、交叉路口）：依重要度由高到低排好，切成「題數」段，每段抽一題，前面的題目比較常見、越後面越難；再分成四段，每段內打亂。
+
 地圖圖層（由下往上）：背景色（＝河、海、沒勾的區）→ 勾選的區（極淡填色＋細虛線區界）→ 底層路網（所有道路含巷弄，極淡灰細線，縮放 13 以上才出現，不能點、不是題目）→ 題目道路（完整幾何，經過沒勾的區也不切）→ 答對／沒答到的顏色 → 交卷後的路名。
 
 輸出：
 
 - `public/data/map.topo.json`：題目道路＋區界（已扣水域）
 - `public/data/base.topo.json`：底層路網（簡化較多，只是背景；放大到 13 才載入）
-- `public/data/roads-index.json`：`id`、`name`（正式名稱）、`districts`（所屬區）、`segs`（有哪幾段，沒分段就沒有這欄）、`en`（英文名，路名牌用）、`cls`（道路等級，只影響線寬）
+- `public/data/roads-index.json`：`id`、`name`（正式名稱）、`districts`（所屬區）、`segs`（有哪幾段，沒分段就沒有這欄）、`en`（英文名，路名牌用）、`cls`（道路等級，只影響線寬）、`imp`（重要度）、`t`（難度）、`st`（最近的捷運站）；另有 `stations`（捷運站名與位置）
 - `data/stats.txt`：每區題數、總題數、排除數
 - `data/coverage.md`：每區官方路名 vs. 題庫，列出官方有但題庫沒有、題庫有但官方沒有的路名（目前涵蓋 96.5%）
 
@@ -58,6 +69,7 @@ npm run build                   # 打包到 dist/
 | `excludeWays` | 排除特定 way | `[123456]` |
 | `excludeNames` | 排除整個路名 | `["某某路"]` |
 | `includeNames` | 強制收錄被規則排除的名字 | `["某某橋"]` |
+| `famous` | 知名但短的老街：強制收錄、重要度 90、算簡單；同名很多時寫「區名:路名」 | `["迪化街", "淡水區:中正路"]` |
 | `aliases` | 別名 | `{"凱達格蘭大道": ["凱道"]}` |
 | `districtFix` | 手動修正所屬區 | `{"某某路": {"add": ["大安區"], "remove": ["中正區"]}}` |
 

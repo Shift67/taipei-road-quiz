@@ -4,7 +4,7 @@ import { Matcher } from './match';
 import { buildSign } from './sign';
 import { MODE_LABEL, store, type Mode, type QResult, type Session } from './store';
 import { districtSummary, type StartConfig } from './start';
-import { clear, fmtClock, fmtInt, fmtPct, h, isCoarse, isWide, keepFocus, shuffle } from './ui';
+import { clear, fmtClock, fmtInt, fmtPct, h, isCoarse, isWide, keepFocus } from './ui';
 import { onViewportChange } from './viewport';
 
 export interface GameHandlers {
@@ -19,33 +19,62 @@ export function newSession(data: GameData, cfg: StartConfig): Session {
     dataVersion: data.version,
     mode: cfg.mode,
     districts: cfg.districts,
+    tier: cfg.tier,
     startedAt: Date.now(),
     elapsedMs: 0,
   };
-  const pool = buildPool(data, cfg.districts);
+  const pool = buildPool(data, cfg.districts, cfg.tier);
   if (cfg.mode === 'free') {
     s.free = { answered: [], log: [], timeLimitMin: cfg.timeLimitMin, ended: null };
   } else {
-    // 同名的路（不同地方的同名路）只出一題，任何一條都算對
-    const byKey = new Map<string, RoadEntry[]>();
-    for (const r of pool) byKey.set(r.key, [...(byKey.get(r.key) ?? []), r]);
-    // 從同名的幾條裡隨機挑一條，但跳過明顯比較短的殘段（看路猜名時太短會看不出來）
-    const pick = (list: RoadEntry[]) => {
-      const max = Math.max(...list.map((r) => r.len));
-      const ok = list.filter((r) => r.len >= max * 0.25);
-      return ok[Math.floor(Math.random() * ok.length)].id;
-    };
-    const picks = shuffle([...byKey.values()]).map(pick);
+    const picks = orderedPicks(pool);
     const n = cfg.count === 'all' ? picks.length : Math.min(cfg.count, picks.length);
-    s.quiz = { count: cfg.count, queue: picks.slice(0, n), idx: 0, results: [], revealed: false, ended: false };
+    s.quiz = { count: cfg.count, queue: spreadByImportance(picks, n), idx: 0, results: [], revealed: false, ended: false };
   }
   return s;
+}
+
+/**
+ * 同名的路（不同地方的同名路）只出一題，任何一條都算對。從同名的幾條裡隨機挑一條，
+ * 但跳過明顯比較短的殘段（看路猜名時太短會看不出來）。回傳依重要度由高到低排好。
+ */
+export function orderedPicks(pool: RoadEntry[], rnd: () => number = Math.random): RoadEntry[] {
+  const byKey = new Map<string, RoadEntry[]>();
+  for (const r of pool) byKey.set(r.key, [...(byKey.get(r.key) ?? []), r]);
+  const pick = (list: RoadEntry[]) => {
+    const max = Math.max(...list.map((r) => r.len));
+    const ok = list.filter((r) => r.len >= max * 0.25);
+    return ok[Math.floor(rnd() * ok.length)];
+  };
+  return [...byKey.values()].map(pick).sort((a, b) => b.imp - a.imp || a.id - b.id);
+}
+
+/**
+ * 由易到難：依重要度排好的路切成 n 段，每段抽一條（前面的題目重要度高、越後面越難），
+ * 再把題目分成四段，每段內打亂，免得順序太死板。
+ */
+export function spreadByImportance(sorted: RoadEntry[], n: number, rnd: () => number = Math.random): number[] {
+  if (n <= 0) return [];
+  const out: RoadEntry[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor((i * sorted.length) / n), b = Math.max(a + 1, Math.floor(((i + 1) * sorted.length) / n));
+    out.push(sorted[a + Math.floor(rnd() * (b - a))]);
+  }
+  const groups = 4;
+  const res: number[] = [];
+  for (let g = 0; g < groups; g++) {
+    const part = out.slice(Math.floor((g * n) / groups), Math.floor(((g + 1) * n) / groups));
+    for (let i = part.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [part[i], part[j]] = [part[j], part[i]]; }
+    res.push(...part.map((r) => r.id));
+  }
+  return res;
 }
 
 export function configOf(s: Session): StartConfig {
   return {
     mode: s.mode,
     districts: s.districts,
+    tier: s.tier ?? 3,
     timeLimitMin: s.free?.timeLimitMin ?? 0,
     count: s.quiz?.count ?? 20,
   };
@@ -86,7 +115,7 @@ class Feedback {
 
 export function startGame(root: HTMLElement, data: GameData, session: Session, handlers: GameHandlers): () => void {
   const mode: Mode = session.mode;
-  const pool = buildPool(data, session.districts);
+  const pool = buildPool(data, session.districts, session.tier ?? 3);
   const poolIds = pool.map((r) => r.id);
   const matcher = new Matcher(pool, data.aliases, data.allKeys);
   const cleanups: (() => void)[] = [];

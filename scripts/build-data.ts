@@ -50,6 +50,18 @@ const QUIZ_TYPES = new Set([
 const CLASS_RANK: Record<string, number> = { trunk: 3, primary: 3, secondary: 2, tertiary: 1 };
 
 const CITY_ORDER = ['台北市', '新北市'];
+/** 永遠不考：合併後短於這個長度（公尺） */
+const NEVER_MIN_M = 150;
+/** 簡單：各區重要度前幾 %（另外 trunk～secondary 也算） */
+const EASY_TOP = 0.2;
+/** 簡單：每區至少幾題（小區最多一半） */
+const EASY_MIN_PER = 15;
+/** 簡單模式的重要度下限（避免很冷門的區，前 20% 也是小路） */
+const EASY_MIN_IMP = Number(process.env.EASY_MIN_IMP ?? 50);
+/** 重要度到這個以上就至少是普通 */
+const NORMAL_MIN_IMP = 45;
+/** 每區補到 15 題時的重要度下限 */
+const EASY_FILL_IMP = 42;
 /** 同名路段相距多遠以內視為同一條路（公尺）。各段算同一條路；隧道、橋梁排除後留下的缺口也要接得起來 */
 const CLUSTER_TOL_M = Number(process.env.CLUSTER_TOL_M ?? 1000);
 /** 保留拓樸的簡化：三角形面積門檻（平方度，約 2 平方公尺）。路口是不同路共用的點，一定保留 */
@@ -455,6 +467,8 @@ interface Overrides {
   includeNames: string[];
   aliases: Record<string, string[]>;
   districtFix: Record<string, { add?: string[]; remove?: string[] }>;
+  /** 有名但短、OSM 等級低的路：強制收錄，重要度直接 90。「路名」或「區名:路名」（同名路很多時指定是哪一區的） */
+  famous?: string[];
 }
 
 function excludeReason(name: string, hw: string): string | null {
@@ -583,6 +597,26 @@ async function main() {
     `(way["natural"="water"];relation["natural"="water"];way["waterway"="riverbank"];relation["waterway"="riverbank"];way["water"="river"];relation["water"="river"];);out geom;`,
     '水域'), REFRESH);
   console.log(`   底層路網 ${baseWays.length} 條 way；水域 ${waterRaw.elements.length} 筆`);
+  const box = `${S.toFixed(5)},${W.toFixed(5)},${N.toFixed(5)},${E.toFixed(5)}`;
+  const busRaw = await cached('overpass/bus.json', () => overpass(
+    `[out:json][timeout:900][bbox:${box}];relation["route"="bus"];way(r);out ids;`, '公車路線經過的 way'), REFRESH);
+  const busWays = new Set<number>(busRaw.elements.filter((e: any) => e.type === 'way').map((e: any) => e.id));
+  const mrtRaw = await cached('overpass/mrt.json', () => overpass(
+    `[out:json][timeout:300][bbox:${box}];(node["railway"="station"]["station"~"^(subway|light_rail|monorail)$"];` +
+    `node["railway"="station"]["subway"="yes"];node["public_transport"="station"]["subway"="yes"];);out body;`, '捷運站'), REFRESH);
+  // 同一站常有好幾個點（不同路線），用站名合併取平均位置
+  const stAcc = new Map<string, { x: number; y: number; n: number }>();
+  for (const e of mrtRaw.elements) {
+    const nm = String(e.tags?.name ?? '').split(/[;／/]/)[0].replace(/[(（].*$/, '').trim().replace(/站$/, '').replace(/^臺/, '台');
+    if (!nm || typeof e.lat !== 'number') continue;
+    const a = stAcc.get(nm) ?? { x: 0, y: 0, n: 0 };
+    a.x += e.lon; a.y += e.lat; a.n++;
+    stAcc.set(nm, a);
+  }
+  const stations = [...stAcc].map(([name, a]) => ({ name: name + '站', lon: a.x / a.n, lat: a.y / a.n }))
+    .filter((st) => districts.some((d) => pointInDistrict(d, st.lon, st.lat)))
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
+  console.log(`   公車路線經過的 way ${busWays.size} 條；捷運站 ${stations.length} 站`);
   // 每個座標點屬於哪些 way，用來判斷一段路有沒有接到別的路
   const vkey = (c: Coord) => c[0].toFixed(7) + ',' + c[1].toFixed(7);
   const vtxWays = new Map<string, number[]>();
@@ -681,6 +715,8 @@ async function main() {
     districts: string[]; lines: Coord[][]; len: number; cx: number; cy: number;
     /** 整段都是 OSM 的 service 路段（靠官方路名救回來的） */
     svc: boolean;
+    ways: WayRec[];
+    imp: number; tier: number; famous: boolean;
   }
   const roads: Road[] = [];
   const mode = <T>(arr: (T | undefined)[]): T | undefined => {
@@ -787,7 +823,7 @@ async function main() {
       roads.push({
         name, key, segs, en: mode(cws.map((w) => w.en)), districts: ds, lines, len: total,
         cls: Math.max(...cws.map((w) => CLASS_RANK[w.hw] ?? 0)), cx: cx / n, cy: cy / n,
-        svc: cws.every((w) => w.hw === 'service'),
+        svc: cws.every((w) => w.hw === 'service'), ways: live, imp: 0, tier: 3, famous: false,
       });
     }
   }
@@ -807,6 +843,114 @@ async function main() {
       fix.remove?.forEach((d) => s.delete(d));
       r.districts = districts.map((d) => d.name).filter((d) => s.has(d));
     }
+  }
+
+  // 4b. 永遠不考的路、知名老街、重要度、難度 -------------------------------
+  console.log('4b. 重要度分級');
+  // 知名街道：「路名」或「區名:路名」
+  const famousSpec = (overrides.famous ?? []).map((s) => {
+    const m = s.split(/[:：]/);
+    return m.length > 1 ? { d: m[0].trim(), k: nameKey(m[1]) } : { d: null as string | null, k: nameKey(m[0]) };
+  });
+  const famousHit = new Set<number>();
+  roads.forEach((r) => {
+    famousSpec.forEach((f, i) => {
+      if (r.key === f.k && (!f.d || r.districts.includes(f.d))) { r.famous = true; famousHit.add(i); }
+    });
+  });
+  const famousMissing = (overrides.famous ?? []).filter((_, i) => !famousHit.has(i));
+  // 主要道路（primary～tertiary）的點，用 500 公尺格子查「附近有沒有主要道路」
+  const MAJOR = new Set(['trunk', 'primary', 'secondary', 'tertiary']);
+  const majorGrid = new Set<string>();
+  const cell = (x: number, y: number) => Math.floor(x / 500) + ',' + Math.floor(y / 500);
+  for (const el of rawWays.values()) {
+    if (!MAJOR.has(el.tags?.highway)) continue;
+    const xy = toXY((el.geometry ?? []).filter(Boolean).map((g: any) => [g.lon, g.lat] as Coord));
+    for (let i = 0; i < xy.length; i += 2) majorGrid.add(cell(xy[i], xy[i + 1]));
+  }
+  const nearMajor = (cs: Coord[]) => {
+    const xy = toXY(cs);
+    for (let i = 0; i < xy.length; i += 2) {
+      const cx = Math.floor(xy[i] / 500), cy = Math.floor(xy[i + 1] / 500);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) if (majorGrid.has((cx + dx) + ',' + (cy + dy))) return true;
+    }
+    return false;
+  };
+  const NEVER_HW = new Set(['service', 'track', 'living_street', 'path', 'footway', 'pedestrian']);
+  const neverCount = new Map<string, number>();
+  const never = (why: string) => { neverCount.set(why, (neverCount.get(why) ?? 0) + 1); return true; };
+  for (let i = roads.length - 1; i >= 0; i--) {
+    const r = roads[i];
+    if (r.famous) continue;
+    const hws = new Set(r.ways.map((w) => w.hw));
+    const drop =
+      (r.len < NEVER_MIN_M && never(`合併後不到 ${NEVER_MIN_M} 公尺`)) ||
+      ([...hws].every((h) => NEVER_HW.has(h)) && never('全部是 service／living_street／pedestrian 等非一般道路')) ||
+      (/社區|新村|產業道路|便道/.test(r.name) && never('名稱含社區、新村、產業道路、便道')) ||
+      ([...hws].every((h) => h === 'unclassified' || h === 'road') && !nearMajor(r.lines.flat()) && never('山上的產業道路（unclassified，500 公尺內沒有主要道路）'));
+    if (drop) roads.splice(i, 1);
+  }
+  // 道路等級分數
+  const HW_SCORE: Record<string, number> = {
+    trunk: 100, primary: 90, secondary: 72, tertiary: 52, unclassified: 28, residential: 22, road: 18,
+    living_street: 10, pedestrian: 10, service: 8,
+  };
+  // 相交：同一個 OSM 節點上有兩條不同題目道路
+  const vtxRoads = new Map<string, Set<number>>();
+  roads.forEach((r, ri) => {
+    for (const w of r.ways) for (const c of w.coords) {
+      const k = vkey(c);
+      const s = vtxRoads.get(k);
+      if (s) s.add(ri); else vtxRoads.set(k, new Set([ri]));
+    }
+  });
+  const crossCount = roads.map(() => new Set<number>());
+  for (const set of vtxRoads.values()) if (set.size > 1) for (const a of set) for (const b of set) if (a !== b) crossCount[a].add(b);
+  // 捷運站 300 公尺
+  const stXY = stations.map((st) => { const a = toXY([[st.lon, st.lat]]); return [a[0], a[1]] as const; });
+  const nearStation = (r: Road) => {
+    let best = Infinity, bi = -1;
+    for (const l of r.lines) {
+      const xy = toXY(l);
+      for (let i = 0; i < xy.length; i += 2) stXY.forEach(([sx, sy], si) => {
+        const d = Math.hypot(xy[i] - sx, xy[i + 1] - sy);
+        if (d < best) { best = d; bi = si; }
+      });
+    }
+    return { dist: best, idx: bi };
+  };
+  const stationOf = new Map<Road, { dist: number; idx: number }>();
+  for (const r of roads) {
+    const hwTop = Math.max(...r.ways.map((w) => HW_SCORE[w.hw] ?? 10));
+    const lenScore = Math.max(0, Math.min(1, Math.log10(Math.max(r.len, 1) / 150) / Math.log10(8000 / 150)));
+    const crossScore = Math.min(1, crossCount[roads.indexOf(r)].size / 20);
+    const busLen = r.ways.filter((w) => busWays.has(w.id)).reduce((n, w) => n + w.len, 0);
+    const busScore = Math.min(1, busLen / Math.max(1, r.len) / 0.5);
+    const st = nearStation(r);
+    stationOf.set(r, st);
+    const mrtScore = st.dist <= 300 ? 1 : 0;
+    r.imp = Math.round(0.45 * hwTop + 100 * (0.2 * lenScore + 0.15 * crossScore + 0.12 * busScore + 0.08 * mrtScore));
+    if (r.famous) r.imp = Math.max(r.imp, 90);
+  }
+  // 難度：1 簡單、2 普通、3 困難
+  //   簡單：trunk／primary／secondary、各區重要度前 20%、知名街道
+  //   普通：簡單＋tertiary＋超過 400 公尺的 residential／unclassified
+  const topCut = new Map<string, number>();
+  const fillCut = new Map<string, number>();
+  for (const d of districts) {
+    const imps = roads.filter((r) => r.districts.includes(d.name)).map((r) => r.imp).sort((a, b) => b - a);
+    // 前 20%，但每區至少 15 題（小區最多一半）
+    const at = (n: number) => (imps.length ? imps[Math.max(0, Math.min(imps.length, n) - 1)] : 101);
+    topCut.set(d.name, Math.max(EASY_MIN_IMP, at(Math.ceil(imps.length * EASY_TOP))));
+    fillCut.set(d.name, Math.max(EASY_FILL_IMP, at(Math.min(EASY_MIN_PER, Math.floor(imps.length / 2)))));
+  }
+  for (const r of roads) {
+    const hws = new Set(r.ways.map((w) => w.hw));
+    const major = ['trunk', 'primary', 'secondary'].some((h) => hws.has(h));
+    const top = r.districts.some((d) => r.imp >= (topCut.get(d) ?? 101) || r.imp >= (fillCut.get(d) ?? 101));
+    if (r.famous || (major && r.imp >= EASY_MIN_IMP) || top) r.tier = 1;
+    else if (hws.has('tertiary') || (r.len >= 400 && (hws.has('residential') || hws.has('unclassified'))) || r.imp >= NORMAL_MIN_IMP) r.tier = 2;
+    else r.tier = 3;
   }
 
   // 穩定排序：名稱 → 位置，讓 id 在資料沒變時保持一致
@@ -884,9 +1028,45 @@ async function main() {
       id: i + 1, name: r.name, districts: r.districts,
       ...(r.segs.length ? { segs: r.segs } : {}),
       ...(r.en ? { en: r.en } : {}), cls: r.cls, len: Math.round(r.len),
+      imp: r.imp, t: r.tier,
+      ...(stationOf.get(r)!.idx >= 0 && stationOf.get(r)!.dist <= 1500 ? { st: stationOf.get(r)!.idx } : {}),
     })),
+    stations: stations.map((st) => [st.name, Math.round(st.lon * 1e5) / 1e5, Math.round(st.lat * 1e5) / 1e5]),
     aliases,
   };
+  // 交叉路口：兩條題目道路共用的 OSM 節點；同一對路 300 公尺內的點合成一個（取平均）
+  const idOf = new Map<Road, number>(roads.map((r, i) => [r, i + 1]));
+  const pairPts = new Map<string, Coord[]>();
+  const vtx2 = new Map<string, Set<number>>();
+  for (const r of roads) for (const w of r.ways) for (const c of w.coords) {
+    const k = vkey(c);
+    const set = vtx2.get(k) ?? new Set<number>();
+    set.add(idOf.get(r)!);
+    vtx2.set(k, set);
+  }
+  for (const [k, set] of vtx2) {
+    if (set.size < 2) continue;
+    const [x, y] = k.split(',').map(Number);
+    const ids = [...set].sort((a, b) => a - b);
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+      const pk = ids[i] + ',' + ids[j];
+      const arr = pairPts.get(pk) ?? [];
+      arr.push([x, y]);
+      pairPts.set(pk, arr);
+    }
+  }
+  const crossings: [number, number, number, number][] = [];
+  for (const [pk, pts] of pairPts) {
+    const [a, b] = pk.split(',').map(Number);
+    const clusters: { x: number; y: number; n: number }[] = [];
+    for (const p of pts) {
+      const [px, py] = toXY([p]);
+      const c = clusters.find((q) => Math.hypot(q.x / q.n - px, q.y / q.n - py) < 300);
+      if (c) { c.x += px; c.y += py; c.n++; } else clusters.push({ x: px, y: py, n: 1 });
+    }
+    for (const c of clusters) crossings.push([a, b, Math.round((c.x / c.n / KX) * 1e5) / 1e5, Math.round((c.y / c.n / KY) * 1e5) / 1e5]);
+  }
+  await writeFile(path.join(OUT, 'crossings.json'), JSON.stringify(crossings));
   await writeFile(path.join(OUT, 'roads-index.json'), JSON.stringify(index));
 
   // 6. 統計 -----------------------------------------------------------------
@@ -899,22 +1079,27 @@ async function main() {
   log('================ 統計 ================');
   log(`資料日期：${new Date().toISOString().slice(0, 10)}（Overpass 快取：${path.relative(ROOT, CACHE)}/overpass）`);
   log('');
-  log('每區題數（一條路的各段合成一題；跨區的路在每個經過的區都算一次）：');
+  log('每區題數（一條路的各段合成一題；跨區的路在每個經過的區都算一次；簡單 ⊂ 普通 ⊂ 困難）：');
   for (const city of CITY_ORDER) {
     const ds = districts.filter((d) => d.city === city);
     const cityRoads = roads.filter((r) => r.districts.some((n) => ds.some((d) => d.name === n)));
     log(`【${city}】${ds.length} 區，去重後 ${cityRoads.length} 題`);
     for (const d of ds) {
       const rs = roads.filter((r) => r.districts.includes(d.name));
-      const segd = rs.filter((r) => r.segs.length).length;
-      log(`  ${d.name.padEnd(4, '　')} ${pad(rs.length, 5)} 題（其中 ${pad(segd, 3)} 條有分段）`);
+      const t1 = rs.filter((r) => r.tier <= 1).length, t2 = rs.filter((r) => r.tier <= 2).length;
+      log(`  ${d.name.padEnd(4, '　')} 簡單 ${pad(t1, 3)}　普通 ${pad(t2, 4)}　困難 ${pad(rs.length, 4)}`);
     }
   }
   const multi = roads.filter((r) => r.districts.length > 1).length;
   const dupNames = new Map<string, number>();
   for (const r of roads) dupNames.set(r.key, (dupNames.get(r.key) ?? 0) + 1);
   log('');
-  log(`總題數（去重）：${roads.length}`);
+  log(`總題數（去重）：${roads.length}（簡單 ${roads.filter((r) => r.tier <= 1).length}、普通 ${roads.filter((r) => r.tier <= 2).length}、困難 ${roads.length}）`);
+  log(`  交叉路口：${crossings.length} 個`);
+  log('');
+  log('永遠不考（所有模式、所有難度）：');
+  for (const [why, n] of neverCount) log(`  ${why}：${n} 條`);
+  log(`知名街道（overrides famous）：${famousSpec.length} 筆，題庫找到 ${famousHit.size} 筆${famousMissing.length ? '；找不到：' + famousMissing.join('、') : ''}`);
   log(`  不同路名：${dupNames.size}；同名但在不同地方（自由輸入時要選是哪裡）額外 ${roads.length - dupNames.size} 題`);
   log(`  有分段的路：${roads.filter((r) => r.segs.length).length}（共 ${roads.reduce((n, r) => n + r.segs.length, 0)} 段）`);
   log(`  跨區的路：${multi}`);

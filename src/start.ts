@@ -1,4 +1,4 @@
-import { buildPool, CITIES, type GameData } from './data';
+import { buildPool, CITIES, type GameData, type Tier } from './data';
 import { MODE_LABEL, store, type Mode, type Session } from './store';
 import { clear, fmtInt, fmtClock, h } from './ui';
 
@@ -7,6 +7,7 @@ export interface StartConfig {
   districts: string[];
   timeLimitMin: number;
   count: number | 'all';
+  tier: Tier;
 }
 
 interface Handlers {
@@ -128,7 +129,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers,
       if (!selected.size) return;
       const ds = data.districts.map((d) => d.name).filter((n) => selected.has(n));
       store.savePrefs({ districts: ds, timeLimitMin, count });
-      handlers.onStart({ mode: m, districts: ds, timeLimitMin, count });
+      handlers.onStart({ mode: m, districts: ds, timeLimitMin, count, tier: prefs.tier ?? 1 });
     };
 
     const cityBlock = (city: string) => {

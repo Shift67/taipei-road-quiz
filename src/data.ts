@@ -11,9 +11,20 @@ export interface RoadEntry {
   en?: string;
   cls: number;
   len: number;
+  /** 重要度 0～100（道路等級、長度、交叉數、公車、捷運站） */
+  imp: number;
+  /** 難度：1 簡單、2 普通、3 困難（簡單 ⊂ 普通 ⊂ 困難） */
+  t: Tier;
+  /** 最近的捷運站（stations 的索引；1.5 公里內才有） */
+  st?: number;
   /** 比對用 key（臺→台） */
   key: string;
 }
+
+export type Tier = 1 | 2 | 3;
+export const TIER_LABEL: Record<Tier, string> = { 1: '簡單', 2: '普通', 3: '困難' };
+
+export interface Station { name: string; lon: number; lat: number }
 
 export interface DistrictEntry {
   name: string;
@@ -32,6 +43,7 @@ export interface GameData {
   byId: Map<number, RoadEntry>;
   roadFeatures: Map<number, Feature<MultiLineString>>;
   districtFeatures: Map<string, Feature<Polygon | MultiPolygon>>;
+  stations: Station[];
   /** alias key → 正式名稱的 key */
   aliases: Map<string, string>;
   /** 全部資料（不分選區）的路名 key，用來判斷「有這條路但不在範圍內」 */
@@ -88,6 +100,7 @@ export async function loadData(): Promise<GameData> {
     version: index.version,
     source: index.source,
     districts: index.districts,
+    stations: (index.stations ?? []).map(([name, lon, lat]: [string, number, number]) => ({ name, lon, lat })),
     roads,
     byId,
     roadFeatures,
@@ -122,8 +135,8 @@ export function districtBounds(data: GameData, names: string[]): Bounds {
   return unionBounds(data.districts.filter((d) => names.includes(d.name)).map((d) => d.bbox));
 }
 
-/** 選中的區 → 題庫（跨區的路只算一次） */
-export function buildPool(data: GameData, districtNames: string[]): RoadEntry[] {
+/** 選中的區＋難度 → 題庫（跨區的路只算一次） */
+export function buildPool(data: GameData, districtNames: string[], tier: Tier = 3): RoadEntry[] {
   const set = new Set(districtNames);
-  return data.roads.filter((r) => r.districts.some((d) => set.has(d)));
+  return data.roads.filter((r) => r.t <= tier && r.districts.some((d) => set.has(d)));
 }
