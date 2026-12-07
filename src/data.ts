@@ -1,0 +1,116 @@
+import { feature as topoFeature } from 'topojson-client';
+import type { Feature, FeatureCollection, MultiLineString, MultiPolygon, Polygon } from 'geojson';
+import { nameKey, numToZh } from './names';
+
+export interface RoadEntry {
+  id: number;
+  name: string;
+  districts: string[];
+  base: string;
+  seg: number | null;
+  en?: string;
+  cls: number;
+  len: number;
+  /** 比對用 key（臺→台） */
+  key: string;
+  baseKey: string;
+}
+
+export interface DistrictEntry {
+  name: string;
+  city: string;
+  code: string;
+  bbox: [number, number, number, number];
+}
+
+export type Bounds = [number, number, number, number];
+
+export interface GameData {
+  version: string;
+  source: string;
+  districts: DistrictEntry[];
+  roads: RoadEntry[];
+  byId: Map<number, RoadEntry>;
+  roadFeatures: Map<number, Feature<MultiLineString>>;
+  districtFeatures: Map<string, Feature<Polygon | MultiPolygon>>;
+  /** alias key → 正式名稱的 key */
+  aliases: Map<string, string>;
+  /** 全部資料（不分選區）的路名 key，用來判斷「有這條路但不在範圍內」 */
+  allKeys: Set<string>;
+}
+
+export const CITIES = ['台北市', '新北市'] as const;
+
+export function segLabel(seg: number): string {
+  return numToZh(seg) + '段';
+}
+
+async function fetchJSON(url: string): Promise<any> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}：HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function loadData(): Promise<GameData> {
+  const base = import.meta.env.BASE_URL;
+  const [index, topo] = await Promise.all([
+    fetchJSON(`${base}data/roads-index.json`),
+    fetchJSON(`${base}data/map.topo.json`),
+  ]);
+  const roads: RoadEntry[] = index.roads.map((r: any) => ({
+    ...r,
+    key: nameKey(r.name),
+    baseKey: nameKey(r.base),
+  }));
+  const byId = new Map(roads.map((r) => [r.id, r]));
+  const roadFC = topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>;
+  const roadFeatures = new Map<number, Feature<MultiLineString>>();
+  for (const f of roadFC.features) roadFeatures.set(Number(f.id), f);
+  const distFC = topoFeature(topo, topo.objects.districts) as unknown as FeatureCollection<Polygon | MultiPolygon>;
+  const districtFeatures = new Map<string, Feature<Polygon | MultiPolygon>>();
+  for (const f of distFC.features) districtFeatures.set((f.properties as any).n, f);
+  const aliases = new Map<string, string>();
+  for (const [a, canon] of Object.entries(index.aliases as Record<string, string>)) aliases.set(nameKey(a), nameKey(canon));
+  return {
+    version: index.version,
+    source: index.source,
+    districts: index.districts,
+    roads,
+    byId,
+    roadFeatures,
+    districtFeatures,
+    aliases,
+    allKeys: new Set(roads.map((r) => r.key)),
+  };
+}
+
+const boundsCache = new Map<number, Bounds>();
+export function roadBounds(data: GameData, id: number): Bounds {
+  let b = boundsCache.get(id);
+  if (b) return b;
+  let w = Infinity, s = Infinity, e = -Infinity, n = -Infinity;
+  const f = data.roadFeatures.get(id);
+  if (f) for (const line of f.geometry.coordinates) for (const [x, y] of line) {
+    if (x < w) w = x; if (x > e) e = x; if (y < s) s = y; if (y > n) n = y;
+  }
+  b = [w, s, e, n];
+  boundsCache.set(id, b);
+  return b;
+}
+
+export function unionBounds(list: Bounds[]): Bounds {
+  return list.reduce<Bounds>(
+    (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])],
+    [Infinity, Infinity, -Infinity, -Infinity],
+  );
+}
+
+export function districtBounds(data: GameData, names: string[]): Bounds {
+  return unionBounds(data.districts.filter((d) => names.includes(d.name)).map((d) => d.bbox));
+}
+
+/** 選中的區 → 題庫（跨區的路只算一次） */
+export function buildPool(data: GameData, districtNames: string[]): RoadEntry[] {
+  const set = new Set(districtNames);
+  return data.roads.filter((r) => r.districts.some((d) => set.has(d)));
+}

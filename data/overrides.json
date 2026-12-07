@@ -1,0 +1,22 @@
+{
+  "_說明": [
+    "build-data 會在處理 OSM 資料時套用這個檔案。改完重跑 npm run build-data。",
+    "renameWays：用 OSM way id 修正單一路段的名稱（例如段數標錯）。way id 可以在 openstreetmap.org/way/<id> 查到。",
+    "renameNames：整批改名，左邊是 OSM 上的名字，右邊是正確名字。右邊填空字串等於排除。",
+    "excludeWays：排除特定 way（錯誤資料）。",
+    "excludeNames：排除整個路名（含所有段），例如「某某路一段」。",
+    "includeNames：強制收錄被規則排除的名字（例如名稱以「橋」結尾但其實是一般道路）。",
+    "aliases：別名，左邊是正式名稱，右邊是可接受的其他寫法陣列。",
+    "districtFix：手動修正所屬區，add 加區、remove 移除區。"
+  ],
+  "renameWays": {},
+  "renameNames": {
+    "右轉橋和路": "橋和路",
+    "尫子上天路": "尪子上天路"
+  },
+  "excludeWays": [],
+  "excludeNames": [],
+  "includeNames": [],
+  "aliases": {},
+  "districtFix": {}
+}

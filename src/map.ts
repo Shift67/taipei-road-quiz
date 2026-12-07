@@ -1,0 +1,306 @@
+import { Map as MLMap, setWorkerUrl, type GeoJSONSource, type ExpressionSpecification } from 'maplibre-gl';
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import type { Feature, FeatureCollection, MultiLineString } from 'geojson';
+import { roadBounds, unionBounds, districtBounds, type Bounds, type GameData } from './data';
+
+setWorkerUrl(workerUrl);
+
+// 地圖配色：只有路牌綠是重點色，其他都是中性灰
+export const COLORS = {
+  outside: '#e2e4e1',
+  districtFill: '#f6f7f5',
+  districtLine: '#a7aba7',
+  road: '#b3b7b3',
+  roadMajor: '#9fa49f',
+  answered: '#0a6a3f',
+  ink: '#1f2422',
+};
+
+export type FocusKind = 'target' | 'correct' | 'wrong' | 'pick';
+
+const EMPTY: FeatureCollection = { type: 'FeatureCollection', features: [] };
+
+/** 線寬跟著縮放變：縮小時細到不會糊成一團，放大時看得清楚 */
+type Num = number | ExpressionSpecification;
+function widthExpr(scale: Num, add: Num = 0): ExpressionSpecification {
+  const w = (minor: number, major: number): ExpressionSpecification =>
+    ['+', add, ['*', scale, ['match', ['get', 'c'], 3, major, 2, (minor + major) / 2 + 0.1, 1, minor + 0.15, minor]]];
+  return ['interpolate', ['exponential', 1.6], ['zoom'], 9, w(0.2, 0.7), 12, w(0.5, 1.3), 14, w(1.2, 2.4), 16, w(2.6, 5), 18, w(7, 12)];
+}
+
+export class QuizMap {
+  map: MLMap;
+  private data: GameData;
+  private ready: Promise<void>;
+  private poolIds: number[] = [];
+  private stateIds = new Set<number>();
+  private districtNames: string[] = [];
+  private flashTimer = 0;
+
+  constructor(container: HTMLElement, data: GameData) {
+    this.data = data;
+    this.map = new MLMap({
+      container,
+      // 不載入任何底圖圖磚（底圖一定有路名），只有純色背景，也沒有 glyphs，所以畫不出任何文字
+      style: {
+        version: 8,
+        sources: {},
+        layers: [{ id: 'bg', type: 'background', paint: { 'background-color': COLORS.outside } }],
+      },
+      bounds: [121.28, 24.67, 122.02, 25.31],
+      minZoom: 8,
+      maxZoom: 18.5,
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+      renderWorldCopies: false,
+      attributionControl: { customAttribution: '道路 © OpenStreetMap contributors｜區界 內政部' },
+      fadeDuration: 0,
+    });
+    this.map.touchZoomRotate.disableRotation();
+    this.map.keyboard.disable();
+    this.ready = new Promise((resolve) => this.map.once('load', () => {
+      this.setupLayers();
+      // 窄螢幕的資料來源先收成「i」按鈕，不要壓到下面的路名牌
+      container.querySelector('.maplibregl-ctrl-attrib.maplibregl-compact')?.classList.remove('maplibregl-compact-show');
+      resolve();
+    }));
+  }
+
+  whenReady() { return this.ready; }
+
+  private setupLayers() {
+    const m = this.map;
+    m.addSource('districts', { type: 'geojson', data: EMPTY });
+    m.addSource('roads', { type: 'geojson', data: EMPTY, tolerance: 0.3 });
+    m.addSource('focus', { type: 'geojson', data: EMPTY });
+    m.addSource('flash', { type: 'geojson', data: EMPTY });
+
+    m.addLayer({ id: 'district-fill', type: 'fill', source: 'districts', paint: { 'fill-color': COLORS.districtFill } });
+    m.addLayer({
+      id: 'district-line', type: 'line', source: 'districts',
+      paint: { 'line-color': COLORS.districtLine, 'line-width': ['interpolate', ['linear'], ['zoom'], 9, 0.6, 14, 1.4], 'line-dasharray': [3, 2] },
+    });
+    // 所有題目道路：很淡的灰線
+    m.addLayer({
+      id: 'roads-base', type: 'line', source: 'roads',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['case', ['>=', ['get', 'c'], 2], COLORS.roadMajor, COLORS.road],
+        'line-width': widthExpr(1),
+        'line-opacity': ['interpolate', ['linear'], ['zoom'], 9, ['match', ['get', 'c'], 3, 0.9, 2, 0.75, 0.45], 13, 1],
+      },
+    });
+    // 已答／未答：用 feature-state 控制，畫在灰線上面
+    m.addLayer({
+      id: 'roads-state', type: 'line', source: 'roads',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['case', ['boolean', ['feature-state', 'answered'], false], COLORS.answered, COLORS.ink],
+        // 已答粗一點；沒答到的細一點、淡一點，被點到的那條（focus 圖層）才看得出來
+        'line-width': widthExpr(
+          ['case', ['boolean', ['feature-state', 'answered'], false], 1.5, 1.1],
+          ['case', ['boolean', ['feature-state', 'answered'], false], 0.8, 0.3]),
+        'line-opacity': ['case',
+          ['boolean', ['feature-state', 'answered'], false], 1,
+          ['boolean', ['feature-state', 'missed'], false], 0.6,
+          0],
+      },
+    });
+    // 答對時亮一下（只在事件發生時）
+    m.addLayer({
+      id: 'flash', type: 'line', source: 'flash',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': COLORS.answered, 'line-width': 14, 'line-opacity': 0, 'line-blur': 2 },
+    });
+    // 目前題目／正確答案／你點到的路
+    m.addLayer({
+      id: 'focus-casing', type: 'line', source: 'focus',
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: { 'line-color': '#ffffff', 'line-width': widthExpr(1.8, 5) },
+    });
+    m.addLayer({
+      id: 'focus-line', type: 'line', source: 'focus',
+      filter: ['!=', ['get', 'k'], 'wrong'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['match', ['get', 'k'], 'correct', COLORS.answered, COLORS.ink],
+        'line-width': widthExpr(1.8, 2.4),
+      },
+    });
+    m.addLayer({
+      id: 'focus-wrong', type: 'line', source: 'focus',
+      filter: ['==', ['get', 'k'], 'wrong'],
+      layout: { 'line-join': 'round' },
+      paint: { 'line-color': COLORS.ink, 'line-width': widthExpr(1.2, 1.6), 'line-dasharray': [2.2, 1.4] },
+    });
+  }
+
+  /** 設定這一局的區域與題目道路 */
+  async setPool(districtNames: string[], ids: number[]) {
+    await this.ready;
+    this.districtNames = districtNames;
+    this.poolIds = ids;
+    const dfs = districtNames.map((n) => this.data.districtFeatures.get(n)).filter(Boolean) as Feature[];
+    (this.map.getSource('districts') as GeoJSONSource).setData({ type: 'FeatureCollection', features: dfs });
+    const rfs = ids.map((id) => this.data.roadFeatures.get(id)).filter(Boolean) as Feature<MultiLineString>[];
+    (this.map.getSource('roads') as GeoJSONSource).setData({ type: 'FeatureCollection', features: rfs });
+    this.clearStates();
+    this.focus([]);
+  }
+
+  setState(ids: Iterable<number>, key: 'answered' | 'missed', on = true) {
+    for (const id of ids) {
+      this.map.setFeatureState({ source: 'roads', id }, { [key]: on });
+      this.stateIds.add(id);
+    }
+  }
+
+  clearStates() {
+    if (!this.map.getSource('roads')) return;
+    this.map.removeFeatureState({ source: 'roads' });
+    this.stateIds.clear();
+  }
+
+  focus(items: { id: number; kind: FocusKind }[]) {
+    const src = this.map.getSource('focus') as GeoJSONSource | undefined;
+    if (!src) return;
+    const features = items.flatMap(({ id, kind }) => {
+      const f = this.data.roadFeatures.get(id);
+      return f ? [{ ...f, properties: { ...f.properties, k: kind } }] : [];
+    });
+    src.setData({ type: 'FeatureCollection', features });
+  }
+
+  /** 答對的路亮起來：一道綠光從寬變窄後消失 */
+  flash(ids: number[]) {
+    const src = this.map.getSource('flash') as GeoJSONSource | undefined;
+    if (!src || !ids.length) return;
+    const features = ids.map((id) => this.data.roadFeatures.get(id)).filter(Boolean) as Feature[];
+    src.setData({ type: 'FeatureCollection', features });
+    cancelAnimationFrame(this.flashTimer);
+    const t0 = performance.now();
+    const D = 900;
+    const step = (t: number) => {
+      const p = Math.min(1, (t - t0) / D);
+      const ease = 1 - Math.pow(1 - p, 3);
+      this.map.setPaintProperty('flash', 'line-opacity', 0.55 * (1 - ease));
+      this.map.setPaintProperty('flash', 'line-width', 22 - 14 * ease);
+      if (p < 1) this.flashTimer = requestAnimationFrame(step);
+      else src.setData(EMPTY);
+    };
+    this.flashTimer = requestAnimationFrame(step);
+  }
+
+  private padding(extra = 0) {
+    const c = this.map.getContainer();
+    const base = Math.min(48, Math.round(Math.min(c.clientWidth, c.clientHeight) * 0.08));
+    return base + extra;
+  }
+
+  fitBounds(b: Bounds, opts: { animate?: boolean; maxZoom?: number; context?: number } = {}) {
+    if (!isFinite(b[0])) return;
+    const c = this.map.getContainer();
+    // context：路的四周各留多少比例的畫面，讓附近的路當參考
+    const ctx = opts.context ?? 0;
+    const base = this.padding();
+    const px = Math.max(base, Math.round(c.clientWidth * ctx));
+    const py = Math.max(base, Math.round(c.clientHeight * ctx));
+    const opt = {
+      padding: { top: py, bottom: py, left: px, right: px },
+      maxZoom: opts.maxZoom ?? 16,
+      duration: opts.animate ? 1100 : 0,
+      essential: true,
+    };
+    // 畫面太小（手機鍵盤開著）時 padding 會超過容器，改用較小的留白
+    if (px * 2 >= c.clientWidth - 20 || py * 2 >= c.clientHeight - 20) {
+      opt.padding = { top: base, bottom: base, left: base, right: base };
+    }
+    this.map.fitBounds([[b[0], b[1]], [b[2], b[3]]], opt);
+  }
+
+  fitAll(animate = false) {
+    this.fitBounds(districtBounds(this.data, this.districtNames), { animate, maxZoom: 15 });
+  }
+
+  fitRoads(ids: number[], opts: { animate?: boolean; maxZoom?: number; context?: number } = {}) {
+    if (!ids.length) return;
+    this.fitBounds(unionBounds(ids.map((id) => roadBounds(this.data, id))), opts);
+  }
+
+  /**
+   * 找點擊位置附近最近的題目道路。tolerance 是螢幕像素，
+   * 所以縮放時自動換算成對應的實際距離。
+   */
+  nearestRoad(x: number, y: number, tolerance: number): { id: number; dist: number } | null {
+    const feats = this.map.queryRenderedFeatures(
+      [[x - tolerance, y - tolerance], [x + tolerance, y + tolerance]],
+      { layers: ['roads-base'] },
+    );
+    let best: { id: number; dist: number } | null = null;
+    const seen = new Set<number>();
+    for (const f of feats) {
+      const id = Number(f.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      // 用完整幾何（不是切過的 tile 幾何）算螢幕距離
+      const full = this.data.roadFeatures.get(id);
+      if (!full) continue;
+      const d = this.screenDistance(full.geometry.coordinates, x, y);
+      if (!best || d < best.dist) best = { id, dist: d };
+    }
+    return best && best.dist <= tolerance ? best : null;
+  }
+
+  private screenDistance(lines: number[][][], x: number, y: number): number {
+    let best = Infinity;
+    const b = this.map.getBounds();
+    const padLng = (b.getEast() - b.getWest()) * 0.2, padLat = (b.getNorth() - b.getSouth()) * 0.2;
+    const W = b.getWest() - padLng, E = b.getEast() + padLng, S = b.getSouth() - padLat, N = b.getNorth() + padLat;
+    for (const line of lines) {
+      let prev: { x: number; y: number } | null = null;
+      let prevIn = false;
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        const inView = c[0] >= W && c[0] <= E && c[1] >= S && c[1] <= N;
+        if (!inView && !prevIn) { prev = null; prevIn = false; continue; }
+        const p = this.map.project([c[0], c[1]]);
+        // 補上前一個點，避免跨出畫面的線段被漏掉
+        if (!prev && i > 0) prev = this.map.project([line[i - 1][0], line[i - 1][1]]);
+        if (prev) {
+          const dx = p.x - prev.x, dy = p.y - prev.y;
+          const l2 = dx * dx + dy * dy;
+          let t = l2 ? ((x - prev.x) * dx + (y - prev.y) * dy) / l2 : 0;
+          t = Math.max(0, Math.min(1, t));
+          best = Math.min(best, Math.hypot(x - (prev.x + t * dx), y - (prev.y + t * dy)));
+        } else {
+          best = Math.min(best, Math.hypot(x - p.x, y - p.y));
+        }
+        prev = p;
+        prevIn = inView;
+      }
+    }
+    return best;
+  }
+
+  /** 容器大小改變時（手機鍵盤彈出／收起）保持畫面上緣不動，避免地圖跳動 */
+  private lastHeight = 0;
+  resizeKeepTop() {
+    const c = this.map.getContainer();
+    const before = this.lastHeight || this.map.getCanvas().clientHeight;
+    this.map.resize();
+    const after = c.clientHeight;
+    this.lastHeight = after;
+    const dh = after - before;
+    // resize() 保持中心不動；再往回平移半個高度差，畫面上緣就不會動
+    if (dh && Math.abs(dh) < 2000) this.map.panBy([0, dh / 2], { duration: 0 });
+  }
+
+  get pool() { return this.poolIds; }
+
+  destroy() {
+    cancelAnimationFrame(this.flashTimer);
+    this.map.remove();
+  }
+}
