@@ -24,6 +24,7 @@ import { topology } from 'topojson-server';
 import { fetch as ufetch, EnvHttpProxyAgent, type Dispatcher } from 'undici';
 import type { Feature, FeatureCollection, MultiPolygon, Polygon, MultiLineString } from 'geojson';
 import { displayName, nameKey, splitSegment } from '../src/names';
+import { makeClipper } from './clip';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CACHE = path.join(ROOT, '.cache');
@@ -1061,30 +1062,53 @@ async function main() {
     console.log(`   跨河／硬接直線檢查：${warned ? warned + ' 處警告' : '沒有問題'}`);
     straightWarnings = warned;
   }
-  let roadBytes = 0;
+  // v1.4：道路一律裁切到區界裡面（用沒扣水域的原始區界，河邊的路不會被切掉）。
+  // 相鄰兩區一起選時，兩邊在同一條邊界上切，路是連續的。
+  const clippers = districts.map((d) => makeClipper(d.rings));
+  let roadBytes = 0, boundaryOnly = 0, droppedListing = 0;
   for (const d of districts) {
-    const feats = simplifiedRoads.filter((f) => roads[Number(f.id) - 1].districts.includes(d.name));
+    const cl = clippers[d.idx];
+    const feats: Feature<MultiLineString>[] = [];
+    for (const f of simplifiedRoads) {
+      const r = roads[Number(f.id) - 1];
+      const lines = f.geometry.coordinates as Coord[][];
+      let pieces = cl.clip(lines);
+      const listed = r.districts.includes(d.name);
+      // 沿著區界的路（官方說兩區都有，路剛好畫在隔壁那側）：改用區界 40 公尺內的部分
+      if (listed && pieces.reduce((n, l) => n + lineLen(l), 0) < 50) {
+        const near = cl.clipNear(lines, BOUNDARY_TOL_M);
+        if (near.length) { pieces = near; boundaryOnly++; }
+      }
+      if (!pieces.length) {
+        // 這區完全看不到這條路：不算這區的題目
+        if (listed) { r.districts = r.districts.filter((n) => n !== d.name); droppedListing++; }
+        continue;
+      }
+      feats.push({ type: 'Feature', id: f.id, properties: f.properties, geometry: { type: 'MultiLineString', coordinates: pieces } });
+    }
     const json = JSON.stringify(quantize(topology({ roads: { type: 'FeatureCollection', features: feats } } as any) as any, 1e5));
     roadBytes += json.length;
     await writeFile(path.join(OUT, 'roads', `${d.code}.topo.json`), json);
   }
+  console.log(`   裁切：沿區界只取 ${BOUNDARY_TOL_M} 公尺內的 ${boundaryOnly} 次；區內完全看不到、從所屬區拿掉 ${droppedListing} 次`);
 
-  // 底層路網：所有道路（含巷弄、沒名字的），只畫極淡的線，不算題目；地圖載好後才載
-  const whichDistrict = (cs: Coord[]) => {
-    const m = cs[Math.floor(cs.length / 2)];
-    return districts.find((d) => m[0] >= d.bbox[0] && m[0] <= d.bbox[2] && m[1] >= d.bbox[1] && m[1] <= d.bbox[3] && pointInDistrict(d, m[0], m[1]));
-  };
-  const baseBy = new Map<string, Coord[][]>();
+  // 底層路網：所有道路（含巷弄、沒名字的），只畫極淡的線，不算題目；地圖載好後才載。一樣裁切到區界
+  const baseBy = new Map<number, Coord[][]>();
   for (const w of baseWays) {
-    const d = whichDistrict(w.coords);
-    if (!d) continue;
-    let arr = baseBy.get(d.code);
-    if (!arr) baseBy.set(d.code, (arr = []));
-    arr.push(w.coords);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of w.coords) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    for (const d of districts) {
+      if (x0 > d.bbox[2] || x1 < d.bbox[0] || y0 > d.bbox[3] || y1 < d.bbox[1]) continue;
+      const pieces = clippers[d.idx].clip([w.coords]);
+      if (!pieces.length) continue;
+      let arr = baseBy.get(d.idx);
+      if (!arr) baseBy.set(d.idx, (arr = []));
+      arr.push(...pieces);
+    }
   }
   let baseBytes = 0;
   for (const d of districts) {
-    const lines = mergeLines(baseBy.get(d.code) ?? []);
+    const lines = mergeLines(baseBy.get(d.idx) ?? []);
     const t = simplifyAll({
       net: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } }] },
     } as any, 3e-9, 4e4); // 只是背景，簡化多一點、精度約 2 公尺就夠
@@ -1134,7 +1158,8 @@ async function main() {
       pairPts.set(pk, arr);
     }
   }
-  const crossings: [number, number, number, number][] = [];
+  // [路 a, 路 b, 經度, 緯度, 所在區的索引]（點擊判定、出題範圍都只算選中的區裡面的路口）
+  const crossings: [number, number, number, number, number][] = [];
   for (const [pk, pts] of pairPts) {
     const [a, b] = pk.split(',').map(Number);
     const clusters: { x: number; y: number; n: number }[] = [];
@@ -1143,7 +1168,11 @@ async function main() {
       const c = clusters.find((q) => Math.hypot(q.x / q.n - px, q.y / q.n - py) < 300);
       if (c) { c.x += px; c.y += py; c.n++; } else clusters.push({ x: px, y: py, n: 1 });
     }
-    for (const c of clusters) crossings.push([a, b, Math.round((c.x / c.n / KX) * 1e5) / 1e5, Math.round((c.y / c.n / KY) * 1e5) / 1e5]);
+    for (const c of clusters) {
+      const lon = Math.round((c.x / c.n / KX) * 1e5) / 1e5, lat = Math.round((c.y / c.n / KY) * 1e5) / 1e5;
+      const di = districts.findIndex((d) => clippers[d.idx].inside(lon, lat));
+      if (di >= 0) crossings.push([a, b, lon, lat, di]);
+    }
   }
   await writeFile(path.join(OUT, 'crossings.json'), JSON.stringify(crossings));
   await writeFile(path.join(OUT, 'roads-index.json'), JSON.stringify(index));

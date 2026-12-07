@@ -63,6 +63,8 @@ export class QuizMap {
       // 交卷後的路名：中文用系統字型在本機畫，glyphs 只處理英數
       localIdeographFontFamily: "'PingFang TC', 'Noto Sans TC', 'Microsoft JhengHei', 'Noto Sans CJK TC', sans-serif",
     });
+    // 開發時給自動測試用（正式版沒有）
+    if (import.meta.env.DEV) (window as unknown as { __map: MLMap }).__map = this.map;
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disable();
     this.ready = new Promise((resolve) => this.map.once('load', () => {

@@ -778,6 +778,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   const samePair = (c: Crossing) => {
     const ka = data.byId.get(c.a)!.key, kb = data.byId.get(c.b)!.key;
     return crossings.filter((o) => {
+      if (!session.districts.includes(data.districts[o.d]?.name)) return false; // 範圍外的路口看不到，不算
       const oa = data.byId.get(o.a)?.key, ob = data.byId.get(o.b)?.key;
       return (oa === ka && ob === kb) || (oa === kb && ob === ka);
     });

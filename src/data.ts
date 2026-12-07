@@ -111,20 +111,36 @@ export async function loadData(): Promise<GameData> {
 }
 
 const roadFiles = new Map<string, Promise<void>>();
-/** 載入這些區的道路幾何（每區一個檔，載過就不再載） */
+/** 每區裁切好的道路：區碼 → 路 id → 線 */
+const roadPieces = new Map<string, Map<number, number[][][]>>();
+
+/**
+ * 載入這些區的道路（每區一個檔，載過就不再載），再把選中的區的部分拼起來放進 roadFeatures。
+ * 每區的檔已經裁切到區界裡面，所以只會畫出選中範圍內的路段；相鄰兩區切在同一條邊界上，拼起來是連續的。
+ */
 export async function loadRoads(data: GameData, districtNames: string[]): Promise<void> {
   const base = import.meta.env.BASE_URL;
-  await Promise.all(data.districts.filter((d) => districtNames.includes(d.name)).map((d) => {
+  const ds = data.districts.filter((d) => districtNames.includes(d.name));
+  await Promise.all(ds.map((d) => {
     let p = roadFiles.get(d.code);
     if (!p) {
       p = fetchJSON(`${base}data/roads/${d.code}.topo.json`).then((topo) => {
         const fc = topoFeature(topo, topo.objects.roads) as unknown as FeatureCollection<MultiLineString>;
-        for (const f of fc.features) if (!data.roadFeatures.has(Number(f.id))) data.roadFeatures.set(Number(f.id), f);
+        roadPieces.set(d.code, new Map(fc.features.map((f) => [Number(f.id), f.geometry.coordinates])));
       }).catch((e) => { roadFiles.delete(d.code); throw e; });
       roadFiles.set(d.code, p);
     }
     return p;
   }));
+  const lines = new Map<number, number[][][]>();
+  for (const d of ds) for (const [id, ls] of roadPieces.get(d.code) ?? []) {
+    const cur = lines.get(id);
+    if (cur) cur.push(...ls); else lines.set(id, ls.slice());
+  }
+  data.roadFeatures = new Map([...lines].map(([id, coordinates]) => [id, {
+    type: 'Feature', id, properties: { c: data.byId.get(id)?.cls ?? 0 }, geometry: { type: 'MultiLineString', coordinates },
+  } as Feature<MultiLineString>]));
+  boundsCache.clear();
 }
 
 /** 這些區的底層路網（只是背景，載不到的區就略過） */
@@ -172,20 +188,20 @@ export function buildPool(data: GameData, districtNames: string[], tier: Tier = 
 
 // ---- 交叉路口 ---------------------------------------------------------------
 
-/** 兩條題目道路交會的地方 */
-export interface Crossing { a: number; b: number; lon: number; lat: number }
+/** 兩條題目道路交會的地方（d：所在區在 districts 的索引） */
+export interface Crossing { a: number; b: number; lon: number; lat: number; d: number }
 
 let crossingsP: Promise<Crossing[]> | null = null;
 /** 交叉路口資料（只有玩交叉路口時才載入） */
 export function loadCrossings(): Promise<Crossing[]> {
   crossingsP ??= fetchJSON(`${import.meta.env.BASE_URL}data/crossings.json`)
-    .then((rows: [number, number, number, number][]) => rows.map(([a, b, lon, lat]) => ({ a, b, lon, lat })))
+    .then((rows: [number, number, number, number, number][]) => rows.map(([a, b, lon, lat, d]) => ({ a, b, lon, lat, d })))
     .catch((e) => { crossingsP = null; throw e; });
   return crossingsP;
 }
 
 /**
- * 交叉路口題庫：兩條路都在難度內、而且兩條路共同經過一個選中的區。
+ * 交叉路口題庫：兩條路都在難度內、而且路口在選中的區裡。
  * 同一對路名（例如很多地方都有中正路和中山路交叉）只出一題，回傳 crossings 的索引，依重要度由高到低。
  */
 export function buildCrossingPool(data: GameData, crossings: Crossing[], districtNames: string[], tier: Tier): number[] {
@@ -194,7 +210,8 @@ export function buildCrossingPool(data: GameData, crossings: Crossing[], distric
   crossings.forEach((c, i) => {
     const ra = data.byId.get(c.a), rb = data.byId.get(c.b);
     if (!ra || !rb || ra.t > tier || rb.t > tier || ra.key === rb.key) return;
-    if (!ra.districts.some((d) => set.has(d) && rb.districts.includes(d))) return;
+    // 路口本身要在選的範圍裡（範圍外的路不畫，路口也看不到）
+    if (!set.has(data.districts[c.d]?.name)) return;
     const k = [ra.key, rb.key].sort().join('×');
     const imp = Math.min(ra.imp, rb.imp);
     const cur = best.get(k);
