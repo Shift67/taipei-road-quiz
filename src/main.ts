@@ -2,7 +2,7 @@ import '@fontsource/noto-sans-tc/700.css';
 import '@fontsource/noto-sans-tc/900.css';
 import '@fontsource/jetbrains-mono/500.css';
 import './style.css';
-import { loadData, type GameData } from './data';
+import { loadCrossings, loadData, type GameData } from './data';
 import { newSession, startGame } from './game';
 import { showStart, type StartConfig } from './start';
 import type { Session } from './store';
@@ -20,27 +20,29 @@ function goStart(data: GameData) {
   document.body.classList.remove('in-game');
   showStart(app, data, {
     onStart: (cfg) => { void startNew(data, cfg); },
-    onResume: (s) => play(data, s),
+    onResume: (s) => { void play(data, s); },
   });
 }
 
 async function startNew(data: GameData, cfg: StartConfig) {
   try {
-    play(data, await newSession(data, cfg));
+    await play(data, await newSession(data, cfg));
   } catch (err) {
     console.error(err);
     alert('題目資料載入失敗，請檢查網路後再試一次。');
   }
 }
 
-function play(data: GameData, session: Session) {
+async function play(data: GameData, session: Session) {
+  // 交叉路口要先載路口資料
+  const crossings = session.mode === 'cross' ? await loadCrossings() : [];
   teardown?.();
   document.body.classList.add('in-game');
   window.scrollTo(0, 0);
   teardown = startGame(app, data, session, {
     onExit: () => goStart(data),
     onRestart: (cfg: StartConfig) => { void startNew(data, cfg); },
-  });
+  }, crossings);
 }
 
 async function boot() {

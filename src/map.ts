@@ -1,4 +1,4 @@
-import { Map as MLMap, Popup, setWorkerUrl, type GeoJSONSource, type ExpressionSpecification } from 'maplibre-gl';
+import { Map as MLMap, Marker, Popup, setWorkerUrl, type GeoJSONSource, type ExpressionSpecification } from 'maplibre-gl';
 import { feature as topoFeature } from 'topojson-client';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -138,7 +138,8 @@ export class QuizMap {
       layout: { 'line-cap': 'round', 'line-join': 'round' },
       paint: {
         'line-color': ['match', ['get', 'k'], 'correct', COLORS.answered, COLORS.ink],
-        'line-width': widthExpr(1.8, 2.4),
+        // pick：看名找路先選起來、還沒按確定的路，畫粗一點
+        'line-width': widthExpr(['match', ['get', 'k'], 'pick', 2.2, 1.8], ['match', ['get', 'k'], 'pick', 4, 2.4]),
       },
     });
     m.addLayer({
@@ -246,6 +247,17 @@ export class QuizMap {
       return f ? [{ ...f, properties: { ...f.properties, k: kind } }] : [];
     });
     src.setData({ type: 'FeatureCollection', features });
+  }
+
+  private markers: Record<string, Marker> = {};
+  /** 交叉路口：你點的位置（pick）、正確的路口（answer）。傳 null 移除 */
+  setMarker(kind: 'pick' | 'answer', lngLat: [number, number] | null) {
+    this.markers[kind]?.remove();
+    delete this.markers[kind];
+    if (!lngLat) return;
+    const el = document.createElement('div');
+    el.className = `xmark xmark-${kind}`;
+    this.markers[kind] = new Marker({ element: el }).setLngLat(lngLat).addTo(this.map);
   }
 
   /** 剛答對的路閃一下：線寬放大再縮回，1 秒後變回一般已答狀態 */

@@ -251,10 +251,10 @@ html.kb-open .dock { padding-bottom: 8px; }
 .answer::placeholder { color: var(--ink-3); }
 .answer:disabled { border-color: var(--line); background: var(--bg); }
 .input-row .btn { min-height: 48px; }
-.mode-locate .input-row { justify-content: flex-end; }
+.mode-locate .input-row, .mode-cross .input-row { justify-content: flex-end; }
 .end-row { justify-content: flex-end; }
 .end-row .btn { min-width: 120px; }
-.mode-locate .input-row .btn { min-width: 120px; }
+.mode-locate .input-row .btn, .mode-cross .input-row .btn { min-width: 120px; }
 
 /* 回饋：浮在輸入框正上方，不推動版面 */
 .feedback {
@@ -388,7 +388,7 @@ summary.side-label { cursor: pointer; min-height: 44px; }
   .side { position: absolute; inset: 0; z-index: 20; display: none; }
   .game.side-open .side { display: flex; }
   .side-close { display: inline-flex; margin-left: auto; }
-  .mode-locate .input-row .btn, .end-row .btn { flex: 1; min-width: 0; }
+  .mode-locate .input-row .btn, .mode-cross .input-row .btn, .end-row .btn { flex: 1; min-width: 0; }
   .qbar { padding: 8px 12px; }
   .qbar-name { font-size: 24px; }
   .sign-zh { font-size: 26px; }
@@ -415,3 +415,22 @@ summary.side-label { cursor: pointer; min-height: 44px; }
 .card-status { font-size: 13px; font-weight: 700; margin-top: 6px; }
 .card-ok { color: var(--sign); }
 .card-miss { color: #d9480f; }
+
+/* ---------------------------------------------------------------- v1.3 */
+.qbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.qbar-x { margin: 0 .35em; color: var(--ink-3); font-weight: 400; }
+.hint-btn { flex: none; }
+.hints { margin: 6px 0 0; padding-left: 1.4em; font-size: 14px; color: var(--ink); }
+.hints li { line-height: 1.6; }
+/* 交叉路口：你點的位置（空心圈）、正確的路口（實心綠點） */
+.xmark { width: 22px; height: 22px; border-radius: 50%; pointer-events: none; }
+.xmark-pick { border: 3px solid var(--ink); background: rgba(255, 255, 255, .6); }
+.xmark-answer { width: 18px; height: 18px; border: 3px solid #fff; background: var(--sign); outline: 1px solid var(--ink); }
+/* 分享成績 */
+.share-dlg { max-width: min(420px, calc(100vw - 24px)); width: 100%; border: 1px solid var(--ink); border-radius: var(--radius); padding: 0 16px 16px; background: var(--surface); color: var(--ink); }
+.share-dlg::backdrop { background: rgba(31, 36, 34, .35); }
+.share-head { display: flex; align-items: center; justify-content: space-between; }
+.share-head h2 { font-family: var(--font-head); font-size: 18px; margin: 12px 0; }
+.share-img { display: block; width: 100%; height: auto; border: 1px solid var(--line); max-height: 60vh; object-fit: contain; }
+.share-actions { display: flex; gap: 8px; margin-top: 12px; }
+.share-actions .btn { flex: 1; text-decoration: none; }

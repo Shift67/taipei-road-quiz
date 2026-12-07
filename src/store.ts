@@ -39,6 +39,8 @@ export interface QuizState {
   /** 目前這題是否已經揭曉答案 */
   revealed: boolean;
   ended: boolean;
+  /** 看路猜名：這題已經看了幾層提示 */
+  hint?: number;
 }
 
 export interface Session {
