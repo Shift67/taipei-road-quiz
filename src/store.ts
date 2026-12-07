@@ -1,22 +1,26 @@
 // 進度存在 localStorage：重新整理不會不見
 import type { Tier } from './data';
 
-export type Mode = 'free' | 'guess' | 'locate';
+export type Mode = 'locate' | 'guess' | 'cross' | 'free';
 
 export const MODE_LABEL: Record<Mode, string> = {
-  free: '自由輸入',
-  guess: '看路猜名',
   locate: '看名找路',
+  guess: '看路猜名',
+  cross: '交叉路口',
+  free: '自由輸入',
 };
 
 export interface QResult {
+  /** 看路猜名、看名找路：路的 id；交叉路口：crossings 的索引 */
   id: number;
   ok: boolean;
   skipped?: boolean;
-  /** 模式 2：玩家打的字 */
+  /** 看路猜名：玩家打的字 */
   given?: string;
-  /** 模式 3：玩家點到的路 id（null = 點到空地） */
+  /** 看名找路：玩家點到的路 id（null = 點到空地）；交叉路口：點的位置離路口幾公尺 */
   clicked?: number | null;
+  /** 看路猜名：用了幾層提示 */
+  hints?: number;
 }
 
 export interface FreeState {
@@ -43,6 +47,10 @@ export interface Session {
   districts: string[];
   /** 難度（舊存檔沒有這欄 → 困難） */
   tier?: Tier;
+  /** 每日挑戰的日期（YYYY-MM-DD） */
+  daily?: string;
+  /** 錯題本練習 */
+  practice?: boolean;
   startedAt: number;
   elapsedMs: number;
   free?: FreeState;
@@ -57,11 +65,20 @@ export interface HistoryEntry {
   total: number;
   at: number;
   ms: number;
+  tier?: Tier;
 }
+
+/** 錯題本：用路名＋所在區記（路的 id 會隨題庫更新改變） */
+export interface Mistake { k: string; d: string; at: number }
+
+export interface DailyRecord { score: number; total: number; at: number; mode: Mode }
 
 const K_SESSION = 'trq:v1:session';
 const K_HISTORY = 'trq:v1:history';
 const K_PREFS = 'trq:v1:prefs';
+const K_MASTERY = 'trq:v1:mastery';
+const K_DAILY = 'trq:v1:daily';
+const K_MISTAKES = 'trq:v1:mistakes';
 
 function read<T>(k: string): T | null {
   try {
@@ -99,7 +116,37 @@ export const store = {
   savePrefs(p: Prefs) {
     write(K_PREFS, { ...(read<Prefs>(K_PREFS) ?? {}), ...p });
   },
+
+  /** 自由輸入各區熟練度（答出的比例，每個難度各記最好的一次） */
+  mastery: (tier: Tier): Record<string, number> => (read<Record<string, Record<string, number>>>(K_MASTERY) ?? {})[tier] ?? {},
+  saveMastery(tier: Tier, byDistrict: Record<string, number>) {
+    const all = read<Record<string, Record<string, number>>>(K_MASTERY) ?? {};
+    const cur = all[tier] ?? {};
+    for (const [d, v] of Object.entries(byDistrict)) cur[d] = Math.max(cur[d] ?? 0, v);
+    all[tier] = cur;
+    write(K_MASTERY, all);
+  },
+
+  daily: (date: string): DailyRecord | null => (read<Record<string, DailyRecord>>(K_DAILY) ?? {})[date] ?? null,
+  saveDaily(date: string, rec: DailyRecord) {
+    const all = read<Record<string, DailyRecord>>(K_DAILY) ?? {};
+    all[date] = rec;
+    // 只留最近 60 天
+    const keys = Object.keys(all).sort().slice(-60);
+    write(K_DAILY, Object.fromEntries(keys.map((k) => [k, all[k]])));
+  },
+
+  mistakes: (): Mistake[] => read<Mistake[]>(K_MISTAKES) ?? [],
+  addMistake(k: string, d: string) {
+    const list = (read<Mistake[]>(K_MISTAKES) ?? []).filter((m) => !(m.k === k && m.d === d));
+    list.unshift({ k, d, at: Date.now() });
+    write(K_MISTAKES, list.slice(0, 300));
+  },
+  removeMistake(k: string, ds: string[]) {
+    write(K_MISTAKES, (read<Mistake[]>(K_MISTAKES) ?? []).filter((m) => !(m.k === k && ds.includes(m.d))));
+  },
+
   clearAll() {
-    for (const k of [K_SESSION, K_HISTORY, K_PREFS]) localStorage.removeItem(k);
+    for (const k of [K_SESSION, K_HISTORY, K_PREFS, K_MASTERY, K_DAILY, K_MISTAKES]) localStorage.removeItem(k);
   },
 };

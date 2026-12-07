@@ -14,22 +14,32 @@ initViewport();
 
 let teardown: (() => void) | null = null;
 
-function goStart(data: GameData, mode?: Session['mode']) {
+function goStart(data: GameData) {
   teardown?.();
   teardown = null;
   document.body.classList.remove('in-game');
   showStart(app, data, {
-    onStart: (cfg) => play(data, newSession(data, cfg)),
+    onStart: (cfg) => { void startNew(data, cfg); },
     onResume: (s) => play(data, s),
-  }, mode);
+  });
+}
+
+async function startNew(data: GameData, cfg: StartConfig) {
+  try {
+    play(data, await newSession(data, cfg));
+  } catch (err) {
+    console.error(err);
+    alert('題目資料載入失敗，請檢查網路後再試一次。');
+  }
 }
 
 function play(data: GameData, session: Session) {
   teardown?.();
   document.body.classList.add('in-game');
+  window.scrollTo(0, 0);
   teardown = startGame(app, data, session, {
     onExit: () => goStart(data),
-    onRestart: (cfg: StartConfig) => play(data, newSession(data, cfg)),
+    onRestart: (cfg: StartConfig) => { void startNew(data, cfg); },
   });
 }
 

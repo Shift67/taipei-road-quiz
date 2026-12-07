@@ -1,9 +1,10 @@
-import { buildPool, districtBounds, placeLabel, segRange, type GameData, type RoadEntry } from './data';
+import { buildCrossingPool, buildPool, districtBounds, loadCrossings, placeLabel, segRange, type GameData, type RoadEntry } from './data';
+import { seeded } from './daily';
 import { QuizMap } from './map';
 import { Matcher } from './match';
 import { buildSign } from './sign';
 import { MODE_LABEL, store, type Mode, type QResult, type Session } from './store';
-import { districtSummary, type StartConfig } from './start';
+import { districtSummary, mistakeRoads, type StartConfig } from './start';
 import { clear, fmtClock, fmtInt, fmtPct, h, isCoarse, isWide, keepFocus } from './ui';
 import { onViewportChange } from './viewport';
 
@@ -14,23 +15,33 @@ export interface GameHandlers {
   onRestart: (cfg: StartConfig) => void;
 }
 
-export function newSession(data: GameData, cfg: StartConfig): Session {
+export async function newSession(data: GameData, cfg: StartConfig): Promise<Session> {
   const s: Session = {
     dataVersion: data.version,
     mode: cfg.mode,
     districts: cfg.districts,
     tier: cfg.tier,
+    ...(cfg.daily ? { daily: cfg.daily } : {}),
+    ...(cfg.practice ? { practice: true } : {}),
     startedAt: Date.now(),
     elapsedMs: 0,
   };
-  const pool = buildPool(data, cfg.districts, cfg.tier);
+  // 每日挑戰：用日期當亂數種子，每個人同一天的題目都一樣
+  const rnd = cfg.daily ? seeded('trq-daily-' + cfg.daily) : Math.random;
   if (cfg.mode === 'free') {
     s.free = { answered: [], log: [], timeLimitMin: cfg.timeLimitMin, ended: null };
-  } else {
-    const picks = orderedPicks(pool);
-    const n = cfg.count === 'all' ? picks.length : Math.min(cfg.count, picks.length);
-    s.quiz = { count: cfg.count, queue: spreadByImportance(picks, n), idx: 0, results: [], revealed: false, ended: false };
+    return s;
   }
+  let sorted: number[];
+  if (cfg.mode === 'cross') {
+    sorted = buildCrossingPool(data, await loadCrossings(), cfg.districts, cfg.tier);
+  } else if (cfg.practice) {
+    sorted = mistakeRoads(data).sort((a, b) => b.imp - a.imp).map((r) => r.id);
+  } else {
+    sorted = orderedPicks(buildPool(data, cfg.districts, cfg.tier), rnd).map((r) => r.id);
+  }
+  const n = cfg.count === 'all' ? sorted.length : Math.min(cfg.count, sorted.length);
+  s.quiz = { count: cfg.count, queue: spreadByImportance(sorted, n, rnd), idx: 0, results: [], revealed: false, ended: false };
   return s;
 }
 
@@ -50,22 +61,22 @@ export function orderedPicks(pool: RoadEntry[], rnd: () => number = Math.random)
 }
 
 /**
- * 由易到難：依重要度排好的路切成 n 段，每段抽一條（前面的題目重要度高、越後面越難），
+ * 由易到難：依重要度排好的題目切成 n 段，每段抽一題（前面的題目重要度高、越後面越難），
  * 再把題目分成四段，每段內打亂，免得順序太死板。
  */
-export function spreadByImportance(sorted: RoadEntry[], n: number, rnd: () => number = Math.random): number[] {
+export function spreadByImportance(sorted: number[], n: number, rnd: () => number = Math.random): number[] {
   if (n <= 0) return [];
-  const out: RoadEntry[] = [];
+  const out: number[] = [];
   for (let i = 0; i < n; i++) {
     const a = Math.floor((i * sorted.length) / n), b = Math.max(a + 1, Math.floor(((i + 1) * sorted.length) / n));
     out.push(sorted[a + Math.floor(rnd() * (b - a))]);
   }
-  const groups = 4;
+  const groups = Math.min(4, n);
   const res: number[] = [];
   for (let g = 0; g < groups; g++) {
     const part = out.slice(Math.floor((g * n) / groups), Math.floor(((g + 1) * n) / groups));
     for (let i = part.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [part[i], part[j]] = [part[j], part[i]]; }
-    res.push(...part.map((r) => r.id));
+    res.push(...part);
   }
   return res;
 }

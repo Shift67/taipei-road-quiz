@@ -140,3 +140,41 @@ export function buildPool(data: GameData, districtNames: string[], tier: Tier = 
   const set = new Set(districtNames);
   return data.roads.filter((r) => r.t <= tier && r.districts.some((d) => set.has(d)));
 }
+
+// ---- 交叉路口 ---------------------------------------------------------------
+
+/** 兩條題目道路交會的地方 */
+export interface Crossing { a: number; b: number; lon: number; lat: number }
+
+let crossingsP: Promise<Crossing[]> | null = null;
+/** 交叉路口資料（只有玩交叉路口時才載入） */
+export function loadCrossings(): Promise<Crossing[]> {
+  crossingsP ??= fetchJSON(`${import.meta.env.BASE_URL}data/crossings.json`)
+    .then((rows: [number, number, number, number][]) => rows.map(([a, b, lon, lat]) => ({ a, b, lon, lat })))
+    .catch((e) => { crossingsP = null; throw e; });
+  return crossingsP;
+}
+
+/**
+ * 交叉路口題庫：兩條路都在難度內、而且兩條路共同經過一個選中的區。
+ * 同一對路名（例如很多地方都有中正路和中山路交叉）只出一題，回傳 crossings 的索引，依重要度由高到低。
+ */
+export function buildCrossingPool(data: GameData, crossings: Crossing[], districtNames: string[], tier: Tier): number[] {
+  const set = new Set(districtNames);
+  const best = new Map<string, { i: number; imp: number }>();
+  crossings.forEach((c, i) => {
+    const ra = data.byId.get(c.a), rb = data.byId.get(c.b);
+    if (!ra || !rb || ra.t > tier || rb.t > tier || ra.key === rb.key) return;
+    if (!ra.districts.some((d) => set.has(d) && rb.districts.includes(d))) return;
+    const k = [ra.key, rb.key].sort().join('×');
+    const imp = Math.min(ra.imp, rb.imp);
+    const cur = best.get(k);
+    if (!cur || imp > cur.imp) best.set(k, { i, imp });
+  });
+  return [...best.values()].sort((x, y) => y.imp - x.imp || x.i - y.i).map((x) => x.i);
+}
+
+/** 交叉路口的重要度：兩條路裡比較冷門的那條 */
+export function crossingImp(data: GameData, c: Crossing): number {
+  return Math.min(data.byId.get(c.a)?.imp ?? 0, data.byId.get(c.b)?.imp ?? 0);
+}
