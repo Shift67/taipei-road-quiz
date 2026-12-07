@@ -135,34 +135,33 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
     }
   };
 
-  // ---- 2. 區域 --------------------------------------------------------------
+  // ---- 2. 區域：勾選清單（依縣市分組），旁邊是預覽縮圖 ----------------------------
   let mastery = store.mastery(tier);
-  const mini = districtMiniMap(data, {
-    isSelected: (n) => selected.has(n),
-    onToggle: (n) => { selected.has(n) ? selected.delete(n) : selected.add(n); save(); update(); },
-    shade: (n) => (n in mastery ? mastery[n] : null),
+  const mini = districtMiniMap(data, { isSelected: (n) => selected.has(n) });
+  const checks = new Map<string, { input: HTMLInputElement; pct: HTMLElement }>();
+  const groupHead = (title: string, names: string[]) => h('div', { class: 'check-head' },
+    h('span', { class: 'check-title' }, title),
+    h('span', { class: 'check-btns' },
+      h('button', { class: 'btn btn-small', type: 'button', onclick: () => { names.forEach((n) => selected.add(n)); save(); update(); } }, '全選'),
+      h('button', { class: 'btn btn-small', type: 'button', onclick: () => { names.forEach((n) => selected.delete(n)); save(); update(); } }, '清除')));
+  const checkItem = (key: string, label: string, onChange: (on: boolean) => void) => {
+    const input = h('input', { type: 'checkbox' }) as HTMLInputElement;
+    input.addEventListener('change', () => onChange(input.checked));
+    const pct = h('span', { class: 'check-pct mono' });
+    checks.set(key, { input, pct });
+    return h('label', { class: 'check' }, input, h('span', { class: 'check-name' }, label), pct);
+  };
+  const districtGroups = CITIES.map((city) => {
+    const ds = data.districts.filter((x) => x.city === city);
+    return h('fieldset', { class: 'check-group' },
+      h('legend', { class: 'sr-only' }, city),
+      groupHead(`${city}（${ds.length} 區）`, ds.map((d) => d.name)),
+      h('div', { class: 'check-grid' }, ...ds.map((d) => checkItem(d.name, d.name, (on) => {
+        on ? selected.add(d.name) : selected.delete(d.name); save(); update();
+      }))));
   });
-  const cityBtn = (city: string) => h('button', {
-    class: 'btn btn-small', type: 'button',
-    onclick: () => { data.districts.filter((d) => d.city === city).forEach((d) => selected.add(d.name)); save(); update(); },
-  }, `${city}全選`);
-  const areaInfo = h('div', { class: 'area-info' });
-  const legend = h('div', { class: 'legend' });
-  const chips = h('details', { class: 'chip-list' }, h('summary', {}, '用清單選'));
-  const chipEls = new Map<string, HTMLButtonElement>();
-  for (const city of CITIES) {
-    chips.append(h('div', { class: 'chip-city' }, city));
-    const row = h('div', { class: 'chips' });
-    for (const d of data.districts.filter((x) => x.city === city)) {
-      const el = h('button', {
-        class: 'chip', type: 'button', 'aria-pressed': 'false',
-        onclick: () => { selected.has(d.name) ? selected.delete(d.name) : selected.add(d.name); save(); update(); },
-      }, d.name);
-      chipEls.set(d.name, el);
-      row.append(el);
-    }
-    chips.append(row);
-  }
+  const areaTotal = h('div', { class: 'area-total' });
+  const masteryNote = h('div', { class: 'opt-note area-note' });
 
   // ---- 3. 難度、4. 題數 -----------------------------------------------------
   const tierSeg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': '難度' });
@@ -199,17 +198,14 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
 
   const update = () => {
     mini.update();
-    for (const [n, el] of chipEls) el.setAttribute('aria-pressed', String(selected.has(n)));
+    for (const [n, c] of checks) {
+      c.input.checked = selected.has(n);
+      const m = mastery[n];
+      c.pct.textContent = m === undefined ? '' : `${Math.round(m * 100)}%`;
+    }
+    masteryNote.hidden = !Object.keys(mastery).length;
+    masteryNote.textContent = `區名旁的百分比：自由輸入（${TIER_LABEL[tier]}）答出的比例`;
     const ds = [...selected];
-    clear(areaInfo);
-    areaInfo.append(selected.size
-      ? h('span', {}, '已選 ', h('span', { class: 'mono' }, String(selected.size)), ' 區：',
-        districtSummary(data.districts.map((d) => d.name).filter((n) => selected.has(n)), data.districts.length))
-      : '還沒選區');
-    const hasMastery = Object.keys(mastery).length > 0;
-    legend.hidden = !hasMastery;
-    clear(legend);
-    if (hasMastery) legend.append(h('span', { class: 'legend-swatch' }, h('i', {}), h('i', {}), h('i', {})), `綠色越深＝自由輸入（${TIER_LABEL[tier]}）答出越多`);
     const pool = buildPool(data, ds, tier);
     clear(total);
     let n = 0;
@@ -228,6 +224,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
       n = count === 'all' ? all : Math.min(count, all);
       total.append('共 ', h('span', { class: 'mono' }, fmtInt(n)), ' 題');
     }
+    areaTotal.replaceChildren(...[...total.childNodes].map((n) => n.cloneNode(true)));
     tierNote.textContent = tier === 1 ? '主幹道和有名的老街' : tier === 2 ? '再加上次要道路和比較長的街' : '全部的路，包括小街';
     startBtn.disabled = !selected.size || !ready || n === 0;
   };
@@ -299,10 +296,10 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
       extraCards(),
       h('section', { class: 'step' }, h('h2', { class: 'step-title' }, '模式'), modeCards),
       h('section', { class: 'step' },
-        h('div', { class: 'step-row' }, h('h2', { class: 'step-title' }, '區域'),
-          h('div', { class: 'area-btns' }, ...CITIES.map(cityBtn),
-            h('button', { class: 'btn btn-small', type: 'button', onclick: () => { selected.clear(); save(); update(); } }, '清除'))),
-        mini.el, areaInfo, legend, chips,
+        h('h2', { class: 'step-title' }, '區域'),
+        h('div', { class: 'area-grid' },
+          h('div', { class: 'area-map' }, mini.el),
+          h('div', { class: 'area-list' }, ...districtGroups, masteryNote, areaTotal)),
       ),
       h('section', { class: 'step step-opts' },
         h('div', { class: 'opt' }, h('div', { class: 'opt-label' }, '難度'), tierSeg),
