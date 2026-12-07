@@ -98,8 +98,8 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
 .resume-meta { color: var(--ink-2); font-size: 14px; }
 .resume-actions { display: flex; gap: 8px; }
 
-/* 今日 10 題、錯題本 */
-.mini-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 14px; }
+/* 今日 10 題 */
+.mini-cards { display: grid; grid-template-columns: 1fr; gap: 8px; margin-top: 14px; }
 .mini-card {
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left;
   min-height: 56px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius);

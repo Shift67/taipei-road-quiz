@@ -13,8 +13,6 @@ export interface StartConfig {
   tier: Tier;
   /** 每日挑戰的日期 */
   daily?: string;
-  /** 錯題本練習 */
-  practice?: boolean;
 }
 
 interface Handlers {
@@ -35,16 +33,6 @@ export function districtSummary(names: string[], total: number): string {
   if (names.length === total) return '全部 41 區';
   if (names.length <= 3) return names.join('、');
   return `${names.slice(0, 2).join('、')} 等 ${names.length} 區`;
-}
-
-/** 錯題本裡、現在題庫還找得到的路 */
-export function mistakeRoads(data: GameData) {
-  const ids = new Set<number>();
-  for (const m of store.mistakes()) {
-    const r = data.roads.find((x) => x.key === m.k && x.districts.includes(m.d));
-    if (r) ids.add(r.id);
-  }
-  return [...ids].map((id) => data.byId.get(id)!);
 }
 
 export function showStart(root: HTMLElement, data: GameData, handlers: Handlers) {
@@ -92,7 +80,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
     );
   };
 
-  // ---- 今日 10 題、錯題本 -----------------------------------------------------
+  // ---- 今日 10 題 -----------------------------------------------------
   const extraCards = () => {
     const date = today();
     const spec = dailySpec(data, date);
@@ -107,20 +95,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
     h('span', { class: 'mini-card-meta' }, rec
       ? h('span', {}, '今天做過了：', h('span', { class: 'mono' }, `${rec.score}/${rec.total}`))
       : `${MODE_LABEL[spec.mode]}・台北市・每人題目一樣`));
-    const mis = mistakeRoads(data);
-    const book = h('button', {
-      class: 'mini-card', type: 'button', disabled: !mis.length,
-      onclick: () => {
-        const m: Mode = mode === 'guess' ? 'guess' : 'locate';
-        const ds = data.districts.map((d) => d.name).filter((n) => mis.some((r) => r.districts.includes(n)));
-        handlers.onStart({ mode: m, districts: ds, tier: 3, count: 'all', timeLimitMin: 0, practice: true });
-      },
-    },
-    h('span', { class: 'mini-card-title' }, '錯題本'),
-    h('span', { class: 'mini-card-meta' }, mis.length
-      ? h('span', {}, h('span', { class: 'mono' }, String(mis.length)), ' 條，練到答對就移除')
-      : '答錯的路會記在這裡'));
-    return h('div', { class: 'mini-cards' }, daily, book);
+    return h('div', { class: 'mini-cards' }, daily);
   };
 
   // ---- 1. 模式 --------------------------------------------------------------
@@ -303,7 +278,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
         list,
         h('label', { class: 'toggle' }, autoFly, '自由輸入答對後自動飛過去'),
         h('div', { class: 'records-actions' }, clearBtn,
-          h('span', { class: 'note' }, '會清掉進行中的進度、歷史紀錄、錯題本和上次的設定。')),
+          h('span', { class: 'note' }, '會清掉進行中的進度、歷史紀錄和上次的設定。')),
       ),
       h('p', { class: 'source' }, `資料：${data.source}・題庫 ${data.version}`),
       h('button', { class: 'version mono', type: 'button', 'aria-label': `版本 ${VERSION}，看更新紀錄`, onclick: () => dialog.showModal() }, VERSION),

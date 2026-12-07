@@ -51,8 +51,6 @@ export interface Session {
   tier?: Tier;
   /** 每日挑戰的日期（YYYY-MM-DD） */
   daily?: string;
-  /** 錯題本練習 */
-  practice?: boolean;
   startedAt: number;
   elapsedMs: number;
   free?: FreeState;
@@ -70,9 +68,6 @@ export interface HistoryEntry {
   tier?: Tier;
 }
 
-/** 錯題本：用路名＋所在區記（路的 id 會隨題庫更新改變） */
-export interface Mistake { k: string; d: string; at: number }
-
 export interface DailyRecord { score: number; total: number; at: number; mode: Mode }
 
 const K_SESSION = 'trq:v1:session';
@@ -80,7 +75,9 @@ const K_HISTORY = 'trq:v1:history';
 const K_PREFS = 'trq:v1:prefs';
 const K_MASTERY = 'trq:v1:mastery';
 const K_DAILY = 'trq:v1:daily';
-const K_MISTAKES = 'trq:v1:mistakes';
+
+// v1.4 移除錯題本：第一次載入時把舊資料清掉
+try { localStorage.removeItem('trq:v1:mistakes'); } catch { /* 隱私模式：略過 */ }
 
 function read<T>(k: string): T | null {
   try {
@@ -138,17 +135,7 @@ export const store = {
     write(K_DAILY, Object.fromEntries(keys.map((k) => [k, all[k]])));
   },
 
-  mistakes: (): Mistake[] => read<Mistake[]>(K_MISTAKES) ?? [],
-  addMistake(k: string, d: string) {
-    const list = (read<Mistake[]>(K_MISTAKES) ?? []).filter((m) => !(m.k === k && m.d === d));
-    list.unshift({ k, d, at: Date.now() });
-    write(K_MISTAKES, list.slice(0, 300));
-  },
-  removeMistake(k: string, ds: string[]) {
-    write(K_MISTAKES, (read<Mistake[]>(K_MISTAKES) ?? []).filter((m) => !(m.k === k && ds.includes(m.d))));
-  },
-
   clearAll() {
-    for (const k of [K_SESSION, K_HISTORY, K_PREFS, K_MASTERY, K_DAILY, K_MISTAKES]) localStorage.removeItem(k);
+    for (const k of [K_SESSION, K_HISTORY, K_PREFS, K_MASTERY, K_DAILY]) localStorage.removeItem(k);
   },
 };

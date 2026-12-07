@@ -5,7 +5,7 @@ import { QuizMap } from './map';
 import { Matcher } from './match';
 import { buildSign } from './sign';
 import { MODE_LABEL, store, type Mode, type QResult, type Session } from './store';
-import { districtSummary, mistakeRoads, type StartConfig } from './start';
+import { districtSummary, type StartConfig } from './start';
 import { clear, fmtClock, fmtInt, fmtPct, h, isCoarse, isWide, keepFocus } from './ui';
 import { onViewportChange } from './viewport';
 
@@ -23,7 +23,6 @@ export async function newSession(data: GameData, cfg: StartConfig): Promise<Sess
     districts: cfg.districts,
     tier: cfg.tier,
     ...(cfg.daily ? { daily: cfg.daily } : {}),
-    ...(cfg.practice ? { practice: true } : {}),
     startedAt: Date.now(),
     elapsedMs: 0,
   };
@@ -36,8 +35,6 @@ export async function newSession(data: GameData, cfg: StartConfig): Promise<Sess
   let sorted: number[];
   if (cfg.mode === 'cross') {
     sorted = buildCrossingPool(data, await loadCrossings(), cfg.districts, cfg.tier);
-  } else if (cfg.practice) {
-    sorted = mistakeRoads(data).sort((a, b) => b.imp - a.imp).map((r) => r.id);
   } else {
     sorted = orderedPicks(buildPool(data, cfg.districts, cfg.tier), rnd).map((r) => r.id);
   }
@@ -186,7 +183,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   const side = h('aside', { class: 'side' },
     h('div', { class: 'side-head' },
       h('div', { class: 'side-mode' }, MODE_LABEL[mode]),
-      h('div', { class: 'side-area' }, session.daily ? `今日 10 題・${session.daily}` : session.practice ? '錯題本' : `${TIER_LABEL[tier]}・${districtSummary(session.districts, data.districts.length)}`),
+      h('div', { class: 'side-area' }, session.daily ? `今日 10 題・${session.daily}` : `${TIER_LABEL[tier]}・${districtSummary(session.districts, data.districts.length)}`),
       sideClose,
     ),
     sideBody,
@@ -893,12 +890,6 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (mode === 'guess' && q.hint) res.hints = q.hint;
     q.results.push(res);
     q.revealed = true;
-    // 錯題本：答錯、跳過就記下來；答對就移除
-    if (mode !== 'cross') {
-      const r = data.byId.get(res.id)!;
-      if (res.ok) store.removeMistake(r.key, r.districts);
-      else store.addMistake(r.key, r.districts[0]);
-    }
     revealFeedback(res);
     renderQbar();
     renderQuiz();
@@ -964,7 +955,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const ok = q.results.filter((r) => r.ok).length;
     store.pushHistory({
       mode, districts: session.districts.length,
-      label: session.daily ? `今日 10 題 ${session.daily}` : session.practice ? '錯題本' : districtSummary(session.districts, data.districts.length),
+      label: session.daily ? `今日 10 題 ${session.daily}` : districtSummary(session.districts, data.districts.length),
       correct: ok, total: q.queue.length, at: Date.now(), ms: Math.round(session.elapsedMs), tier,
     });
     if (session.daily) store.saveDaily(session.daily, { score: ok, total: q.queue.length, at: Date.now(), mode });
@@ -990,7 +981,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
 
   // ---- 分享成績 ---------------------------------------------------------------
   const share = () => {
-    const area = session.daily ? '台北市 12 區' : session.practice ? '錯題本' : districtSummary(session.districts, data.districts.length);
+    const area = session.daily ? '台北市 12 區' : districtSummary(session.districts, data.districts.length);
     if (mode === 'free') {
       const total = pool.length;
       void openShare({
