@@ -33,7 +33,7 @@ const serviceWorker = (): Plugin => ({
     hash.update(files.join('\n'));
     // 開站一定要的：頁面、程式、樣式、題庫索引、區界。字型和各區道路等用到才快取
     const shell = ['./', ...files.filter((f) => /\.(m?js|css)$/.test(f)).map((f) => './' + f),
-      './data/roads-index.json', './data/districts.topo.json'];
+      './data/roads-index.json', './data/districts.topo.json', './data/areas.json'];
     const tpl = readFileSync(path.resolve('src/sw-template.js'), 'utf8');
     this.emitFile({
       type: 'asset', fileName: 'sw.js',

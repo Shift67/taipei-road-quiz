@@ -1,4 +1,4 @@
-import { buildCrossingPool, buildPool, CITIES, loadCrossings, TIER_LABEL, type Crossing, type GameData, type Tier } from './data';
+import { areaToken, buildCrossingPool, buildPool, CITIES, isAreaToken, isKnownUnit, loadCrossings, TIER_LABEL, unitLabel, type Crossing, type GameData, type Tier } from './data';
 import { DAILY_COUNT, dailySpec, today } from './daily';
 import { districtMiniMap } from './minimap';
 import { MODE_LABEL, store, type Mode, type Session } from './store';
@@ -30,16 +30,25 @@ const MODE_DESC: Record<Mode, string> = {
 };
 
 export function districtSummary(names: string[], total: number): string {
-  if (names.length === total) return '全部 41 區';
-  if (names.length <= 3) return names.join('、');
-  return `${names.slice(0, 2).join('、')} 等 ${names.length} 區`;
+  const ds = names.filter((n) => !isAreaToken(n));
+  const areas = names.filter(isAreaToken).map(unitLabel);
+  if (!areas.length) {
+    if (ds.length === total) return '全部 41 區';
+    if (ds.length <= 3) return ds.join('、');
+    return `${ds.slice(0, 2).join('、')} 等 ${ds.length} 區`;
+  }
+  const all = [...(ds.length === total ? ['全部 41 區'] : ds), ...areas];
+  if (all.length <= 3) return all.join('、');
+  return `${all.slice(0, 2).join('、')} 等 ${all.length} 處`;
 }
 
 export function showStart(root: HTMLElement, data: GameData, handlers: Handlers) {
   const prefs = store.prefs();
   const validModes = new Set<Mode>(MODES);
   let mode: Mode = prefs.mode && validModes.has(prefs.mode) ? prefs.mode : 'free';
-  const selected = new Set<string>((prefs.districts ?? []).filter((d) => data.districts.some((x) => x.name === d)));
+  const selected = new Set<string>((prefs.districts ?? []).filter((d) => isKnownUnit(data, d)));
+  /** 選取範圍：區（依清單順序），再來是生活圈 */
+  const ordered = () => [...data.districts.map((d) => d.name), ...data.areas.map((a) => areaToken(a.id))].filter((n) => selected.has(n));
   if (!prefs.districts) data.districts.filter((d) => d.city === '台北市').forEach((d) => selected.add(d.name));
   let timeLimitMin = prefs.timeLimitMin ?? 0;
   let count: number | 'all' = prefs.count ?? 20;
@@ -48,7 +57,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
   let mrt = prefs.mrt ?? false;
 
   const save = () => store.savePrefs({
-    mode, tier, count, timeLimitMin, mrt, districts: data.districts.map((d) => d.name).filter((n) => selected.has(n)),
+    mode, tier, count, timeLimitMin, mrt, districts: ordered(),
   });
 
   clear(root);
@@ -138,9 +147,13 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
 
   // ---- 2. 區域：勾選清單（依縣市分組），旁邊是預覽縮圖 ----------------------------
   let mastery = store.mastery(tier);
-  const mini = districtMiniMap(data, { isSelected: (n) => selected.has(n) });
+  const mini = districtMiniMap(data, {
+    isSelected: (n) => selected.has(n),
+    shapes: data.areas.map((a) => ({ id: areaToken(a.id), name: a.name, rings: a.rings })),
+    isShapeSelected: (id) => selected.has(id),
+  });
   const checks = new Map<string, { input: HTMLInputElement; pct: HTMLElement }>();
-  const groupHead = (title: string, names: string[]) => h('div', { class: 'check-head' },
+  const groupHead = (title: string | Node, names: string[]) => h('div', { class: 'check-head' },
     h('span', { class: 'check-title' }, title),
     h('span', { class: 'check-btns' },
       h('button', { class: 'btn btn-small', type: 'button', onclick: () => { names.forEach((n) => selected.add(n)); save(); update(); } }, '全選'),
@@ -161,6 +174,18 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
         on ? selected.add(d.name) : selected.delete(d.name); save(); update();
       }))));
   });
+  // 生活圈（測試）：手畫的範圍，可以和區混選，範圍取聯集
+  const areaGroup = data.areas.length ? h('fieldset', { class: 'check-group check-group-areas' },
+    h('legend', { class: 'sr-only' }, '生活圈（測試）'),
+    groupHead(h('span', {}, '生活圈（測試）', h('span', { class: 'mode-tag test-tag' }, '測試')), data.areas.map((a) => areaToken(a.id))),
+    h('div', { class: 'check-grid check-grid-areas' }, ...data.areas.map((a) => {
+      const tok = areaToken(a.id);
+      const item = checkItem(tok, a.name, (on) => { on ? selected.add(tok) : selected.delete(tok); save(); update(); });
+      item.classList.add('check-area');
+      item.querySelector('.check-name')!.append(h('span', { class: 'check-desc' }, a.desc));
+      item.title = a.desc;
+      return item;
+    }))) : null;
   const areaTotal = h('div', { class: 'area-total' });
   const masteryNote = h('div', { class: 'opt-note area-note' });
 
@@ -199,7 +224,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
   const go = () => {
     if (!selected.size) return;
     save();
-    handlers.onStart({ mode, districts: data.districts.map((d) => d.name).filter((n) => selected.has(n)), timeLimitMin, count, tier });
+    handlers.onStart({ mode, districts: ordered(), timeLimitMin, count, tier });
   };
 
   const update = () => {
@@ -305,7 +330,7 @@ export function showStart(root: HTMLElement, data: GameData, handlers: Handlers)
         h('h2', { class: 'step-title' }, '區域'),
         h('div', { class: 'area-grid' },
           h('div', { class: 'area-map' }, mini.el),
-          h('div', { class: 'area-list' }, ...districtGroups, masteryNote, areaTotal)),
+          h('div', { class: 'area-list' }, ...districtGroups, areaGroup, masteryNote, areaTotal)),
       ),
       h('section', { class: 'step step-opts' },
         h('div', { class: 'opt' }, h('div', { class: 'opt-label' }, '難度'), tierSeg),

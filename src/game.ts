@@ -1,4 +1,4 @@
-import { buildCrossingPool, buildPool, districtBounds, loadCrossings, placeLabel, segRange, TIER_LABEL, type Crossing, type GameData, type RoadEntry } from './data';
+import { buildCrossingPool, buildPool, crossingInRange, districtBounds, isAreaToken, roadInRange, unitLabel, loadCrossings, placeLabel, segRange, TIER_LABEL, type Crossing, type GameData, type RoadEntry } from './data';
 import { openShare } from './share';
 import { seeded } from './daily';
 import { QuizMap } from './map';
@@ -320,7 +320,9 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   // =========================================================================
   const answered = new Set<number>(session.free?.answered ?? []);
   const districtTotals = new Map<string, number>();
-  for (const r of pool) for (const d of r.districts) if (session.districts.includes(d)) districtTotals.set(d, (districtTotals.get(d) ?? 0) + 1);
+  /** 這條路算不算這個範圍（區或生活圈）的 */
+  const inUnit = (n: string, r: RoadEntry) => roadInRange([n], r);
+  for (const n of session.districts) districtTotals.set(n, pool.filter((r) => inUnit(n, r)).length);
 
   const freeSide = {
     big: h('div', { class: 'big mono' }),
@@ -333,16 +335,12 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
 
   const districtRows = () => {
     clear(freeSide.districts);
-    const counts = new Map<string, number>();
-    for (const id of answered) {
-      const r = data.byId.get(id);
-      if (r) for (const d of r.districts) counts.set(d, (counts.get(d) ?? 0) + 1);
-    }
+    const got_ = [...answered].map((id) => data.byId.get(id)).filter((r): r is RoadEntry => !!r);
     for (const d of session.districts) {
       const tot = districtTotals.get(d) ?? 0;
-      const got = counts.get(d) ?? 0;
+      const got = got_.filter((r) => inUnit(d, r)).length;
       freeSide.districts.append(h('div', { class: 'drow' },
-        h('span', { class: 'drow-name' }, d),
+        h('span', { class: 'drow-name' }, unitLabel(d)),
         h('span', { class: 'drow-bar' }, h('span', { class: 'drow-fill', style: `width:${tot ? (got / tot) * 100 : 0}%` })),
         h('span', { class: 'drow-num mono' }, `${got}/${tot}`),
         h('span', { class: 'drow-pct mono' }, fmtPct(got, tot)),
@@ -435,10 +433,10 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     );
     // 依區分組，每組可展開
     for (const d of session.districts) {
-      const list = missed.filter((r) => r.districts.includes(d));
+      const list = missed.filter((r) => inUnit(d, r));
       if (!list.length) continue;
       const ul = h('ul', { class: 'mlist' });
-      const det = h('details', { class: 'mgroup' }, h('summary', {}, `${d} 沒答到 `, h('span', { class: 'mono' }, fmtInt(list.length)), ' 條'), ul);
+      const det = h('details', { class: 'mgroup' }, h('summary', {}, `${unitLabel(d)} 沒答到 `, h('span', { class: 'mono' }, fmtInt(list.length)), ' 條'), ul);
       det.addEventListener('toggle', () => {
         if (det.open && !ul.childElementCount) {
           list.slice().sort((a, b) => a.key.localeCompare(b.key, 'zh-Hant'))
@@ -469,7 +467,8 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     // 各區熟練度：首頁的區域縮圖用顏色深淺顯示
     const got = new Map<string, number>();
     for (const id of answered) for (const d of data.byId.get(id)?.districts ?? []) got.set(d, (got.get(d) ?? 0) + 1);
-    store.saveMastery(tier, Object.fromEntries(session.districts.map((d) => [d, (got.get(d) ?? 0) / Math.max(1, districtTotals.get(d) ?? 0)])));
+    store.saveMastery(tier, Object.fromEntries(session.districts.filter((d) => !isAreaToken(d))
+      .map((d) => [d, (got.get(d) ?? 0) / Math.max(1, districtTotals.get(d) ?? 0)])));
     store.clearSession();
     buildFreeSide();
     renderTimer();
@@ -807,7 +806,7 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
   const CROSS_OK_M = 150;
   /** 交叉路口：點在別的真實路口 20px 內，算「點到別的路口」 */
   const OTHER_CROSS_PX = 20;
-  const inArea = (o: Crossing) => session.districts.includes(data.districts[o.d]?.name);
+  const inArea = (o: Crossing) => crossingInRange(data, session.districts, o);
   const poolSet = new Set(poolIds);
   /** 同一對路名的所有路口（很多地方都有中正路和中山路交叉，點到哪一個都算對） */
   const samePair = (c: Crossing) => {

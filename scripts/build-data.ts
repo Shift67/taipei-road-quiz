@@ -9,6 +9,7 @@
  *   public/data/roads/<區碼>.topo.json 該區的題目道路（id 對應索引；跨區的路每區各一份）
  *   public/data/base/<區碼>.topo.json 該區的底層路網（只是背景）
  *   public/data/crossings.json        交叉路口
+ *   public/data/areas.json            生活圈（測試）：外框、題目 id、路口索引；道路和底層路網在 roads/、base/ 的 area-<id>.topo.json
  *   public/data/roads-index.json  題庫索引：id、正式名稱、所屬區、基底路名、段號
  *   data/stats.txt                 統計（每區題數、總題數、排除數）
  */
@@ -511,6 +512,36 @@ interface WayRec {
   rb: boolean;
   len: number;
   credit: Map<number, number>;
+}
+
+/** Sutherland–Hodgman：把多邊形 subject 裁到凸多邊形 clip 裡面（生活圈的外框用） */
+function clipConvex(subject: Coord[], clip: Coord[], label: string): Coord[] {
+  const n = clip.length;
+  const area2 = clip.reduce((s, p, i) => s + p[0] * clip[(i + 1) % n][1] - clip[(i + 1) % n][0] * p[1], 0);
+  const sign = Math.sign(area2);
+  for (let i = 0; i < n; i++) {
+    const [a, b, c] = [clip[i], clip[(i + 1) % n], clip[(i + 2) % n]];
+    if (Math.sign((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])) === -sign)
+      throw new Error(`生活圈 ${label}：有限縮區時多邊形要是凸的`);
+  }
+  const inside = (p: Coord, a: Coord, b: Coord) => sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) >= 0;
+  const cross = (p: Coord, q: Coord, a: Coord, b: Coord): Coord => {
+    const r = [q[0] - p[0], q[1] - p[1]], s2 = [b[0] - a[0], b[1] - a[1]];
+    const t = ((a[0] - p[0]) * s2[1] - (a[1] - p[1]) * s2[0]) / (r[0] * s2[1] - r[1] * s2[0]);
+    return [p[0] + t * r[0], p[1] + t * r[1]];
+  };
+  let out = subject;
+  for (let i = 0; i < n && out.length; i++) {
+    const a = clip[i], b = clip[(i + 1) % n], inp = out;
+    out = [];
+    for (let j = 0; j < inp.length; j++) {
+      const p = inp[j], q = inp[(j + 1) % inp.length];
+      const pi = inside(p, a, b), qi = inside(q, a, b);
+      if (pi) out.push(p);
+      if (pi !== qi) out.push(cross(p, q, a, b));
+    }
+  }
+  return out;
 }
 
 async function main() {
@@ -1211,6 +1242,62 @@ async function main() {
   await writeFile(path.join(OUT, 'crossings.json'), JSON.stringify(crossings));
   await writeFile(path.join(OUT, 'roads-index.json'), JSON.stringify(index));
 
+  // 5b. 生活圈（測試）：手畫的多邊形（data/areas.json），可加「限縮區」只取那一區裡面的部分 --------
+  // 道路、底層路網、交叉路口都裁切到多邊形裡；路只要有一段在裡面（合計 AREA_MIN_M 公尺以上）就算這個生活圈的題目。
+  // 題目 5 題以下的生活圈剔除（列在統計裡）
+  const AREA_MIN_M = 30, AREA_MIN_Q = 5;
+  const areaLog: string[] = [];
+  {
+    const src = path.join(ROOT, 'data', 'areas.json');
+    const defs: { id: string; 名稱: string; 一句說明: string; polygon: Coord[]; 限縮區?: string }[] =
+      existsSync(src) ? JSON.parse(await readFile(src, 'utf8')) : [];
+    const out: any[] = [];
+    for (const a of defs) {
+      const ring = new Float64Array(a.polygon.flat());
+      const acl = makeClipper([ring]);
+      const within = a.限縮區 ? districts.find((d) => d.name === a.限縮區) : undefined;
+      if (a.限縮區 && !within) throw new Error(`生活圈 ${a.id}：找不到限縮區 ${a.限縮區}`);
+      const clipA = (ls: Coord[][]) => { const p = acl.clip(ls); return within && p.length ? clippers[within.idx].clip(p) : p; };
+      const insideA = (x: number, y: number) => acl.inside(x, y) && (!within || clippers[within.idx].inside(x, y));
+      const feats: Feature<MultiLineString>[] = [];
+      for (const f of simplifiedRoads) {
+        const pieces = clipA(f.geometry.coordinates as Coord[][]);
+        if (pieces.reduce((n, l) => n + lineLen(l), 0) < AREA_MIN_M) continue;
+        feats.push({ type: 'Feature', id: f.id, properties: f.properties, geometry: { type: 'MultiLineString', coordinates: pieces } });
+      }
+      const name = `${a.名稱}（${a.id}）`;
+      if (feats.length <= AREA_MIN_Q) { areaLog.push(`  剔除：${name} 只有 ${feats.length} 題`); continue; }
+      const ids = feats.map((f) => Number(f.id));
+      const idSet = new Set(ids);
+      const cross = crossings.flatMap((c, i) => (idSet.has(c[0]) && idSet.has(c[1]) && insideA(c[2], c[3]) ? [i] : []));
+      await writeFile(path.join(OUT, 'roads', `area-${a.id}.topo.json`),
+        JSON.stringify(quantize(topology({ roads: { type: 'FeatureCollection', features: feats } } as any) as any, 1e5)));
+      const [bx0, by0, bx1, by1] = acl.bbox;
+      const baseLines: Coord[][] = [];
+      for (const w of baseWays) {
+        if (!w.coords.some(([x, y]) => x >= bx0 - 0.01 && x <= bx1 + 0.01 && y >= by0 - 0.01 && y <= by1 + 0.01)) continue;
+        baseLines.push(...clipA([w.coords]));
+      }
+      await writeFile(path.join(OUT, 'base', `area-${a.id}.topo.json`), JSON.stringify(simplifyAll({
+        net: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: mergeLines(baseLines) } }] },
+      } as any, 3e-9, 4e4)));
+      // 畫在地圖上的外框：有限縮區時取「區界 ∩ 多邊形」（Sutherland–Hodgman，多邊形要是凸的）
+      const r5 = (v: number) => Math.round(v * 1e5) / 1e5;
+      const outline: Coord[][] = within ? within.rings.map((r) => clipConvex(
+        Array.from({ length: r.length / 2 }, (_, i) => [r[i * 2], r[i * 2 + 1]] as Coord), a.polygon, a.id)).filter((r) => r.length >= 3)
+        : [a.polygon];
+      const tiers = ids.map((id) => roads[id - 1].tier);
+      out.push({
+        id: a.id, name: a.名稱, desc: a.一句說明, ...(a.限縮區 ? { within: a.限縮區 } : {}),
+        rings: outline.map((r) => r.map(([x, y]) => [r5(x), r5(y)])),
+        bbox: [Math.min(...outline.flat().map((c) => c[0])), Math.min(...outline.flat().map((c) => c[1])),
+          Math.max(...outline.flat().map((c) => c[0])), Math.max(...outline.flat().map((c) => c[1]))].map(r5), roads: ids, cross,
+      });
+      areaLog.push(`  ${a.名稱.padEnd(6, '　')} 簡單 ${String(tiers.filter((t) => t <= 1).length).padStart(3)}　普通 ${String(tiers.filter((t) => t <= 2).length).padStart(3)}　困難 ${String(ids.length).padStart(3)}　路口 ${String(cross.length).padStart(3)}`);
+    }
+    await writeFile(path.join(OUT, 'areas.json'), JSON.stringify(out));
+  }
+
   // 6. 統計 -----------------------------------------------------------------
   const sizeIdx = Buffer.byteLength(JSON.stringify(index));
   const lines: string[] = [];
@@ -1240,6 +1327,9 @@ async function main() {
   for (const r of xs) log(`  ${r.name}（${r.districts.join('、')}）`);
   log(`總題數（去重）：${roads.length}（簡單 ${roads.filter((r) => r.tier <= 1).length}、普通 ${roads.filter((r) => r.tier <= 2).length}、困難 ${roads.length}）`);
   log(`  交叉路口：${crossings.length} 個`);
+  log('');
+  log('生活圈（測試；題數 ' + 'AREA_MIN_Q'.replace('AREA_MIN_Q', String(AREA_MIN_Q)) + ' 題以下剔除）：');
+  for (const l of areaLog) log(l);
   log('');
   log('永遠不考（所有模式、所有難度）：');
   for (const [why, n] of neverCount) log(`  ${why}：${n} 條`);

@@ -2,7 +2,7 @@ import { Map as MLMap, Marker, Popup, setWorkerUrl, type GeoJSONSource, type Exp
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { Feature, FeatureCollection, MultiLineString } from 'geojson';
-import { loadBaseNet, roadBounds, unionBounds, districtBounds, type Bounds, type GameData } from './data';
+import { loadBaseNet, rangeFeatures, roadBounds, unionBounds, districtBounds, type Bounds, type GameData } from './data';
 
 setWorkerUrl(workerUrl);
 
@@ -266,7 +266,7 @@ export class QuizMap {
     this.districtNames = districtNames;
     this.poolIds = ids;
     void this.loadNet(districtNames);
-    const dfs = districtNames.map((n) => this.data.districtFeatures.get(n)).filter(Boolean) as Feature[];
+    const dfs = rangeFeatures(this.data, districtNames) as Feature[];
     (this.map.getSource('districts') as GeoJSONSource).setData({ type: 'FeatureCollection', features: dfs });
     const rfs = ids.flatMap((id) => {
       const f = this.data.roadFeatures.get(id);
