@@ -771,20 +771,26 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     const active = new Set<number>();
     let g: { id: number; x: number; y: number; t: number; bad: boolean } | null = null;
     box.addEventListener('pointerdown', (e) => {
+      // isPrimary：這是新手勢的第一根手指（或滑鼠），之前記著的手指一定都已經放開了。
+      // 縮放時偶爾有一根手指的放開事件沒送到地圖，不清掉的話之後每一下都會被當成第二根手指、永遠沒反應
+      if (e.isPrimary) { active.clear(); g = null; }
       active.add(e.pointerId);
-      if (active.size === 1) g = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), bad: false };
+      if (active.size === 1) g = { id: e.pointerId, x: e.clientX, y: e.clientY, t: e.timeStamp, bad: false };
       else if (g) g.bad = true; // 第二根手指：縮放，不算
     });
     box.addEventListener('pointermove', (e) => {
       if (g && e.pointerId === g.id && Math.hypot(e.clientX - g.x, e.clientY - g.y) >= TAP_MOVE_PX) g.bad = true;
     });
     const end = (e: PointerEvent, cancel: boolean) => {
+      if (!active.has(e.pointerId)) return;
       active.delete(e.pointerId);
       const cur = g;
       if (!cur) return;
       if (e.pointerId === cur.id) {
-        const isTap = !cancel && !cur.bad && active.size === 0 && performance.now() - cur.t < TAP_MS
-          && Math.hypot(e.clientX - cur.x, e.clientY - cur.y) < TAP_MOVE_PX;
+        // 時間用事件本身的時間戳：地圖正在畫、主執行緒忙的時候，處理器會晚執行，不能用執行當下的時間
+        const isTap = !cancel && !cur.bad && active.size === 0 && e.timeStamp - cur.t < TAP_MS
+          && Math.hypot(e.clientX - cur.x, e.clientY - cur.y) < TAP_MOVE_PX
+          && box.contains(e.target as Node);
         g = null;
         if (isTap) {
           const rect = qm.map.getCanvas().getBoundingClientRect();
@@ -794,8 +800,11 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
         }
       }
     };
-    box.addEventListener('pointerup', (e) => end(e, false));
-    box.addEventListener('pointercancel', (e) => end(e, true));
+    // 放開、取消聽整個視窗：手指在地圖外放開也記得到
+    const onUp = (e: PointerEvent) => end(e, false), onCancel = (e: PointerEvent) => end(e, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    cleanups.push(() => { window.removeEventListener('pointerup', onUp, true); window.removeEventListener('pointercancel', onCancel, true); });
   }
 
   /** 公尺距離（小範圍近似） */
