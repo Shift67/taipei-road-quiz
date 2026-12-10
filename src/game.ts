@@ -294,7 +294,13 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (picking && /^[1-9]$/.test(e.key) && !input.value && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // 選地方：按數字鍵（輸入框是空的時候）
       const r = picking[Number(e.key) - 1];
-      if (r && !answered.has(r.id)) { e.preventDefault(); choosePlace(r); }
+      if (r && !answered.has(r.id)) { e.preventDefault(); togglePlace(r); }
+      return;
+    }
+    if (picking && e.key === 'Enter' && !input.value) {
+      // 選地方：Enter 確定（輸入框是空的時候）
+      e.preventDefault();
+      confirmPlaces();
       return;
     }
     if (e.key === 'Escape') {
@@ -495,44 +501,92 @@ export function startGame(root: HTMLElement, data: GameData, session: Session, h
     if (answered.size === pool.length) endFree('done');
   };
 
+  /** 一次答對好幾條（同名路複選）：全部亮起來，鏡頭框住全部 */
+  const answerRoads = (rs: RoadEntry[]) => {
+    if (rs.length === 1) { answerRoad(rs[0]); return; }
+    const st = session.free!;
+    for (const r of rs) { answered.add(r.id); st.log.unshift(r.id); }
+    st.answered = [...answered];
+    const ids = rs.map((r) => r.id);
+    qm.setState(ids, 'answered');
+    const r0 = rs[0];
+    const en = r0.en ?? matcher.roadsWithKey(r0.key).find((o) => o.en)?.en;
+    feedback.sign(r0.name, en, `${rs.length} 個地方`);
+    if (autoFly) qm.flyToRoads(ids, visiblePad());
+    qm.flash(ids);
+    renderFree();
+    persist();
+    if (answered.size === pool.length) endFree('done');
+  };
+
+  // 同名的路在好幾個地方：可以複選，按「確定」一次答掉
   let picking: RoadEntry[] | null = null;
+  const chosen = new Set<number>();
   const closePicker = () => {
     picking = null;
+    chosen.clear();
     picker.hidden = true;
     clear(picker);
   };
-  const choosePlace = (r: RoadEntry) => {
+  let drawPicks = () => {};
+  const togglePlace = (r: RoadEntry) => {
+    if (chosen.has(r.id)) chosen.delete(r.id); else chosen.add(r.id);
+    drawPicks();
+  };
+  const confirmPlaces = () => {
+    if (!picking || !chosen.size) return;
+    const rs = picking.filter((r) => chosen.has(r.id) && !answered.has(r.id));
     closePicker();
-    answerRoad(r);
+    if (rs.length) answerRoads(rs);
     refocus();
   };
   const openPicker = (name: string, roads: RoadEntry[]) => {
     const order = new Map(data.districts.map((d, i) => [d.name, i]));
     const first = (r: RoadEntry) => Math.min(...r.districts.map((d) => order.get(d) ?? 99));
     picking = roads.slice().sort((a, b) => first(a) - first(b));
+    chosen.clear();
     clear(picker);
+    const open = picking.filter((r) => !answered.has(r.id));
     const cancel = h('button', { class: 'btn btn-quiet picker-cancel', type: 'button', onclick: () => { closePicker(); refocus(); } }, '取消');
-    keepFocus(cancel);
-    const opts = h('div', { class: 'picker-opts' });
-    picking.forEach((r, i) => {
+    const all = h('button', {
+      class: 'btn picker-all', type: 'button',
+      onclick: () => {
+        const everything = open.every((r) => chosen.has(r.id));
+        for (const r of open) everything ? chosen.delete(r.id) : chosen.add(r.id);
+        drawPicks();
+      },
+    }, '全選');
+    const ok = h('button', { class: 'btn btn-primary picker-ok', type: 'button', onclick: () => confirmPlaces() }, '確定') as HTMLButtonElement;
+    for (const b of [cancel, all, ok]) keepFocus(b);
+    const opts = h('div', { class: 'picker-opts', role: 'group', 'aria-label': `${name}：選一個或多個地方` });
+    const btns = picking.map((r, i) => {
       const done = answered.has(r.id);
       const b = h('button', {
-        class: 'pick', type: 'button', disabled: done,
+        class: 'pick', type: 'button', disabled: done, 'aria-pressed': 'false',
         'aria-label': `${placeLabel(r)}${done ? '（已答）' : ''}`,
-        onclick: () => choosePlace(r),
+        onclick: () => togglePlace(r),
       },
       i < 9 ? h('span', { class: 'pick-no mono' }, String(i + 1)) : null,
       h('span', { class: 'pick-name' }, placeLabel(r)),
       done ? h('span', { class: 'pick-done' }, '已答') : null);
       keepFocus(b);
       opts.append(b);
+      return { r, b };
     });
+    drawPicks = () => {
+      for (const { r, b } of btns) b.setAttribute('aria-pressed', String(chosen.has(r.id)));
+      ok.disabled = !chosen.size;
+      ok.textContent = chosen.size > 1 ? `確定（${chosen.size}）` : '確定';
+      all.textContent = open.length && open.every((r) => chosen.has(r.id)) ? '全不選' : '全選';
+    };
     picker.append(
       h('div', { class: 'picker-head' },
-        h('div', { class: 'picker-q' }, h('b', {}, name), ` 有 ${picking.length} 條，你說的是哪裡的？`),
+        h('div', { class: 'picker-q' }, h('b', {}, name), ` 有 ${picking.length} 條，你說的是哪裡的？可以複選`),
         cancel),
       opts,
+      h('div', { class: 'picker-foot' }, all, ok),
     );
+    drawPicks();
     picker.hidden = false;
   };
 

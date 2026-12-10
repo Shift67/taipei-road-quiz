@@ -309,6 +309,11 @@ html.kb-open .dock { padding-bottom: 8px; }
   font-size: 12px; color: var(--ink-2); border: 1px solid var(--line); border-radius: 3px;
 }
 .pick-done { font-size: 12px; }
+.pick[aria-pressed="true"] { color: #fff; background: var(--sign); border-color: var(--sign); }
+.pick[aria-pressed="true"] .pick-no { color: #fff; border-color: rgba(255, 255, 255, .6); }
+.picker-foot { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+.picker-foot .btn { min-height: 44px; }
+.picker-ok { min-width: 96px; }
 @media (pointer: coarse) { .pick-no { display: none; } }
 
 /* ---------------------------------------------------------------- 路名牌 */

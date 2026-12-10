@@ -365,7 +365,12 @@ export class QuizMap {
    * 下面要扣掉鍵盤、輸入列、路名牌擋住的高度，路才會落在看得到的地方。
    */
   flyToRoad(id: number, pad: { top: number; bottom: number; left: number; right: number }) {
-    const b = roadBounds(this.data, id);
+    this.flyToRoads([id], pad);
+  }
+
+  /** 飛到這幾條路（同名路複選時一次框住全部） */
+  flyToRoads(ids: number[], pad: { top: number; bottom: number; left: number; right: number }) {
+    const b = unionBounds(ids.map((id) => roadBounds(this.data, id)));
     if (!isFinite(b[0])) return;
     const c = this.map.getContainer();
     const p = { ...pad };
