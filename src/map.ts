@@ -39,7 +39,8 @@ export class QuizMap {
   private data: GameData;
   private ready: Promise<void>;
   private poolIds: number[] = [];
-  private stateIds = new Set<number>();
+  /** 每條路的狀態（答對、沒答到）自己記一份：WebGL 重建時 MapLibre 會把 feature state 弄丟，要補回去 */
+  private states = new Map<number, { answered?: boolean; missed?: boolean }>();
   private districtNames: string[] = [];
   private flashTimer = 0;
 
@@ -69,6 +70,12 @@ export class QuizMap {
     if (import.meta.env.DEV) (window as unknown as { __map: MLMap }).__map = this.map;
     this.map.touchZoomRotate.disableRotation();
     this.map.keyboard.disable();
+    // iPad、手機睡太久，瀏覽器會收掉 WebGL；MapLibre 重建時道路還在，但答對的綠線（feature state）會不見。
+    // 重建後、以及之後第一次畫完時，把記著的狀態補回去
+    this.map.on('webglcontextrestored', () => {
+      this.reapplyStates();
+      this.map.once('idle', () => this.reapplyStates());
+    });
     this.ready = new Promise((resolve) => this.map.once('load', () => {
       this.setupLayers();
       // 窄螢幕的資料來源先收成「i」按鈕，不要壓到下面的路名牌
@@ -281,14 +288,21 @@ export class QuizMap {
   setState(ids: Iterable<number>, key: 'answered' | 'missed', on = true) {
     for (const id of ids) {
       this.map.setFeatureState({ source: 'roads', id }, { [key]: on });
-      this.stateIds.add(id);
+      this.states.set(id, { ...this.states.get(id), [key]: on });
     }
   }
 
   clearStates() {
+    this.states.clear();
     if (!this.map.getSource('roads')) return;
     this.map.removeFeatureState({ source: 'roads' });
-    this.stateIds.clear();
+  }
+
+  /** 把記著的狀態重新套到地圖上 */
+  private reapplyStates() {
+    if (!this.map.getSource('roads')) return;
+    for (const [id, st] of this.states) this.map.setFeatureState({ source: 'roads', id }, st);
+    this.map.triggerRepaint();
   }
 
   focus(items: { id: number; kind: FocusKind }[]) {
